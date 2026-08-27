@@ -1,0 +1,7 @@
+*.txt
+logs/
+terrain/
+*parm
+*.tlog
+*.raw
+*.bin
