@@ -1,12 +1,18 @@
 from flask import Flask, Response, render_template_string, request
 from pymavlink import mavutil
-import math, json, threading, time, subprocess, tempfile, os
+import argparse, math, json, threading, time, subprocess, tempfile, os
 
-FENCE_FILE = '/hdd/projects/swarm/area.txt'
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument('num_drones', nargs='?', type=int, default=8,
+                    help='Number of drones (default: 8)')
+    return p.parse_args()
+
+FENCE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'area.txt')
 WORLD_NAME = 'iris_runway_temp'
 ORIGIN_LAT = -35.363262
 ORIGIN_LON  = 149.165237
-NUM_DRONES  = 8
+NUM_DRONES  = parse_args().num_drones
 
 DRONE_NAMES = [f'drone{i+1}' for i in range(NUM_DRONES)]
 BASE_PORT   = 14550
@@ -209,7 +215,7 @@ def load_fence_route():
         return {'status':'ok','msg':f"Fence loaded — {len(s['cells'])} cells",
                 'cells':s['cells'],'fence':s['poly'],
                 'zones':s['zones'],'paths':s['paths'],
-                'colors':DRONE_COLORS[:NUM_DRONES],
+                'colors':[DRONE_COLORS[i % len(DRONE_COLORS)] for i in range(NUM_DRONES)],
                 'names':DRONE_NAMES}
     except Exception as e:
         return {'status':'error','msg':str(e)},400
@@ -336,7 +342,7 @@ HTML = """<!DOCTYPE html>
     <b>Step 1 — Draw fence in MAVProxy console:</b><br><br>
     <code>fence list</code><br>
     <code>fence draw inc</code> &nbsp;← click 4 corners on map<br>
-    <code>fence save /hdd/projects/swarm/area.txt</code><br><br>
+    <code>fence save {{fence_file}}</code><br><br>
     <b>Step 2 — Load it here:</b><br><br>
     <button class="btn" id="loadBtn" onclick="loadFence()">Load Fence</button>
     <span id="loadStatus" style="font-size:12px;color:#aaa;margin-left:8px"></span>
@@ -363,8 +369,8 @@ HTML = """<!DOCTYPE html>
 
 <script>
   var NUM = {{num_drones}};
-  var COLORS = {{colors}};
-  var NAMES  = {{names}};
+  var COLORS = {{colors|safe}};
+  var NAMES  = {{names|safe}};
   var cells=[],fence=[],zones=[],paths=[];
   var W=640,H=640,PAD=55;
   var minLat,maxLat,minLon,maxLon;
@@ -416,6 +422,7 @@ HTML = """<!DOCTYPE html>
   }
 
   function draw(visited,dr){
+    if(!fence||!fence.length||!cells||!cells.length) return;
     var cv=document.getElementById('c'),ctx=cv.getContext('2d');
     ctx.clearRect(0,0,W,H);
 
@@ -519,6 +526,8 @@ HTML = """<!DOCTYPE html>
     } else { btn.style.background='#8e44ad';btn.innerText='RTL';status('RTL cancelled'); }
   }
 
+  loadFence();
+
   var es=new EventSource('/stream');
   es.onmessage=function(e){
     var d=JSON.parse(e.data);
@@ -551,8 +560,9 @@ HTML = """<!DOCTYPE html>
 def index():
     return render_template_string(HTML,
         num_drones=NUM_DRONES,
-        colors=json.dumps(DRONE_COLORS[:NUM_DRONES]),
-        names=json.dumps(DRONE_NAMES))
+        colors=json.dumps([DRONE_COLORS[i % len(DRONE_COLORS)] for i in range(NUM_DRONES)]),
+        names=json.dumps(DRONE_NAMES),
+        fence_file=FENCE_FILE)
 
 if __name__ == '__main__':
     import signal,sys

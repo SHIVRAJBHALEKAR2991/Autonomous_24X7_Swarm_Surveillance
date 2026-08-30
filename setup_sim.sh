@@ -9,7 +9,7 @@ WORLD_OUT="/home/shivraj/ardupilot_gazebo/worlds/iris_runway_temp.sdf"
 echo "=== Setting up simulation for $N drone(s) ==="
 
 # ── create model copies for drones 3+ ────────────────────────────────────
-for i in $(seq 3 $N); do
+for i in $(seq 2 $N); do
     MODEL_NAME="iris_with_gimbal${i}"
     MODEL_DIR="${MODEL_BASE}/${MODEL_NAME}"
     PORT=$((9002 + (i-1)*10))
