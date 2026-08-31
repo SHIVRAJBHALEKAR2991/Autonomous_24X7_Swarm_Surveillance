@@ -5,3 +5,5 @@ terrain/
 *.tlog
 *.raw
 *.bin
+assets/
+__pycache__/

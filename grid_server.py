@@ -9,7 +9,8 @@ def parse_args():
     return p.parse_args()
 
 FENCE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'area.txt')
-WORLD_NAME = 'iris_runway_temp'
+ARUCO_DIR  = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'assets', 'aruco_markers')
+WORLD_NAME = 'iris_runway'
 ORIGIN_LAT = -35.363262
 ORIGIN_LON  = 149.165237
 NUM_DRONES  = parse_args().num_drones
@@ -31,11 +32,26 @@ state = {'phase': 'waiting'}
 
 visited      = {n: set() for n in DRONE_NAMES}
 drones       = {}
+drone_alt    = {}   # relative altitude (m) per drone, kept updated from telemetry
+drone_heading= {}   # heading (deg) per drone, kept updated from telemetry
 mav          = {}
 last_seen    = {}
 cruise_alt   = {'value': 10}
 cruise_speed = {'value': 3}
 mission_running = {'active': False}
+
+# lat/lon/yaw captured the moment each drone is armed — RTL returns here
+home_pose    = {n: None for n in DRONE_NAMES}
+RTL_TIMEOUT_SECONDS = 120
+
+# battery-swap state
+battery_swap_flags = {n: False for n in DRONE_NAMES}   # toggled from the UI
+drone_status        = {n: 'idle' for n in DRONE_NAMES}  # 'mission' | 'returning_to_podium' |
+                                                          # 'landing' | 'swapping_battery' |
+                                                          # 'rearming'
+BATTERY_SWAP_SECONDS = 15
+LAND_TIMEOUT_SECONDS = 30
+REARM_ALT_SETTLE_SECONDS = 4
 
 # ── geometry ───────────────────────────────────────────────────────────────
 def parse_fence(path):
@@ -104,9 +120,24 @@ def spawn_sdf(sdf_str):
         '--timeout','5000','--req',f'sdf_filename: "{fname}"'],capture_output=True)
     time.sleep(0.5); os.unlink(fname)
 
+def ensure_aruco_marker(marker_id,size_px=600):
+    path=os.path.join(ARUCO_DIR,f'marker_{marker_id}.png')
+    if not os.path.exists(path):
+        import cv2
+        os.makedirs(ARUCO_DIR,exist_ok=True)
+        aruco_dict=cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        img=cv2.aruco.generateImageMarker(aruco_dict,marker_id,size_px)
+        border=size_px//8
+        img=cv2.copyMakeBorder(img,border,border,border,border,
+                                cv2.BORDER_CONSTANT,value=255)
+        cv2.imwrite(path,img)
+    return path
+
 def spawn_fence_in_gazebo(poly):
     gz_pts=[gps_to_gz(la,lo) for la,lo in poly]
     WALL_H,WALL_T=8.0,0.05
+    PODIUM_S,PODIUM_H=1.0,0.05
+    MARKER_S,MARKER_T=0.8,0.002
     for i in range(len(gz_pts)):
         p1,p2=gz_pts[i],gz_pts[(i+1)%len(gz_pts)]
         mx,my=(p1[0]+p2[0])/2,(p1[1]+p2[1])/2
@@ -118,7 +149,8 @@ def spawn_fence_in_gazebo(poly):
     <link name='link'><visual name='v'><cast_shadows>0</cast_shadows>
       <geometry><box><size>{length:.4f} {WALL_T} {WALL_H}</size></box></geometry>
       <material><ambient>1 0.5 0 0.6</ambient><diffuse>1 0.5 0 0.6</diffuse>
-        <emissive>0.4 0.2 0 1</emissive></material></visual></link>
+        <emissive>0.4 0.2 0 1</emissive></material>
+      <transparency>0.6</transparency></visual></link>
   </model></sdf>""")
     for i,(x,y) in enumerate(gz_pts):
         spawn_sdf(f"""<?xml version='1.0'?><sdf version='1.9'>
@@ -128,6 +160,24 @@ def spawn_fence_in_gazebo(poly):
       <geometry><cylinder><radius>0.15</radius><length>{WALL_H}</length></cylinder></geometry>
       <material><ambient>1 0.2 0 1</ambient><diffuse>1 0.2 0 1</diffuse>
         <emissive>0.6 0.1 0 1</emissive></material></visual></link>
+  </model></sdf>""")
+        marker_path=ensure_aruco_marker(i%50)
+        spawn_sdf(f"""<?xml version='1.0'?><sdf version='1.9'>
+  <model name='fence_podium_{i}'><static>1</static>
+    <pose>{x:.4f} {y:.4f} {PODIUM_H/2:.4f} 0 0 0</pose>
+    <link name='link'><visual name='v'><cast_shadows>0</cast_shadows>
+      <geometry><box><size>{PODIUM_S} {PODIUM_S} {PODIUM_H}</size></box></geometry>
+      <material><ambient>0.6 0.6 0.6 1</ambient><diffuse>0.6 0.6 0.6 1</diffuse></material>
+    </visual></link>
+  </model></sdf>""")
+        spawn_sdf(f"""<?xml version='1.0'?><sdf version='1.9'>
+  <model name='fence_marker_{i}'><static>1</static>
+    <pose>{x:.4f} {y:.4f} {PODIUM_H+MARKER_T/2:.4f} 0 0 0</pose>
+    <link name='link'><visual name='v'><cast_shadows>0</cast_shadows>
+      <geometry><box><size>{MARKER_S} {MARKER_S} {MARKER_T}</size></box></geometry>
+      <material><lighting>0</lighting>
+        <pbr><metal><albedo_map>{marker_path}</albedo_map></metal></pbr></material>
+    </visual></link>
   </model></sdf>""")
     print("Fence spawned in Gazebo")
 
@@ -144,13 +194,21 @@ def load_fence():
     print(f"Fence loaded: {len(cells)} cells  zones={sizes}")
 
 # ── mavlink ────────────────────────────────────────────────────────────────
-def arm_and_takeoff(drone, alt=5):
+def arm_and_takeoff(drone, drone_name, alt=5, record_home=True):
+    if record_home and drone_name in drones:
+        lat, lon = drones[drone_name]
+        home_pose[drone_name] = {'lat': lat, 'lon': lon,
+                                  'yaw': drone_heading.get(drone_name, 0.0)}
     drone.set_mode('GUIDED'); time.sleep(0.5)
     drone.mav.command_long_send(drone.target_system,drone.target_component,
         mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,0,1,0,0,0,0,0,0)
     time.sleep(1)
     drone.mav.command_long_send(drone.target_system,drone.target_component,
         mavutil.mavlink.MAV_CMD_NAV_TAKEOFF,0,0,0,0,0,0,0,alt)
+
+def set_yaw(drone, yaw_deg):
+    drone.mav.command_long_send(drone.target_system,drone.target_component,
+        mavutil.mavlink.MAV_CMD_CONDITION_YAW,0,yaw_deg,0,0,0,0,0,0)
 
 def set_speed(drone, spd):
     drone.mav.command_long_send(drone.target_system,drone.target_component,
@@ -167,19 +225,124 @@ def send_pos(drone,lat,lon,alt):
         mavutil.mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT,
         0b0000111111111000,int(lat*1e7),int(lon*1e7),alt,0,0,0,0,0,0,0,0)
 
+def nearest_podium(lat, lon):
+    """Podiums sit at each fence corner (state['poly']). Return the closest one."""
+    poly = state.get('poly') or []
+    if not poly:
+        return lat, lon
+    best = min(poly, key=lambda p: haversine(lat, lon, p[0], p[1]))
+    return best
+
+def land_drone(drone, lat, lon, yaw=0):
+    """Send a LAND command targeted at a specific lat/lon (and yaw) location."""
+    drone.mav.command_long_send(drone.target_system, drone.target_component,
+        mavutil.mavlink.MAV_CMD_NAV_LAND, 0, 0, 0, 0, yaw, lat, lon, 0)
+
+def battery_swap_routine(drone, drone_name):
+    """
+    Fly to the nearest podium, land, wait BATTERY_SWAP_SECONDS,
+    then re-arm/take off and resume normal mission flight.
+    Runs on the same worker thread as run_mission - it blocks that
+    drone's mission loop until finished (or cancelled while still en route).
+    """
+    if drone_name not in drones:
+        battery_swap_flags[drone_name] = False
+        drone_status[drone_name] = 'mission'
+        return
+
+    lat, lon = drones[drone_name]
+    plat, plon = nearest_podium(lat, lon)
+
+    # ── fly to the podium ────────────────────────────────────────────────
+    drone_status[drone_name] = 'returning_to_podium'
+    while mission_running['active'] and battery_swap_flags.get(drone_name):
+        send_pos(drone, plat, plon, cruise_alt['value'])
+        if drone_name in drones and haversine(drones[drone_name][0], drones[drone_name][1], plat, plon) < 1.5:
+            break
+        time.sleep(0.3)
+
+    if not (mission_running['active'] and battery_swap_flags.get(drone_name)):
+        # cancelled (toggled back off, or mission stopped) before reaching podium
+        drone_status[drone_name] = 'mission'
+        battery_swap_flags[drone_name] = False
+        return
+
+    # ── land at the podium ───────────────────────────────────────────────
+    drone_status[drone_name] = 'landing'
+    land_drone(drone, plat, plon)
+    timeout = time.time() + LAND_TIMEOUT_SECONDS
+    while drone_alt.get(drone_name, 99) > 0.3 and time.time() < timeout:
+        time.sleep(0.5)
+
+    # ── swap the battery ─────────────────────────────────────────────────
+    drone_status[drone_name] = 'swapping_battery'
+    time.sleep(BATTERY_SWAP_SECONDS)
+
+    # ── re-arm, take off, resume ────────────────────────────────────────
+    drone_status[drone_name] = 'rearming'
+    arm_and_takeoff(drone, drone_name, cruise_alt['value'], record_home=False)
+    time.sleep(REARM_ALT_SETTLE_SECONDS)
+    set_speed(drone, cruise_speed['value'])
+
+    battery_swap_flags[drone_name] = False
+    drone_status[drone_name] = 'mission'
+
+def rtl_and_land(drone, drone_name):
+    """
+    Fly back to the lat/lon recorded when this drone was armed and land
+    facing the same heading it had at arm time. Falls back to the
+    autopilot's own RTL if no home pose was ever recorded (e.g. drone
+    was never armed through this server).
+    """
+    pose = home_pose.get(drone_name)
+    if not pose:
+        drone.mav.command_long_send(drone.target_system, drone.target_component,
+            mavutil.mavlink.MAV_CMD_NAV_RETURN_TO_LAUNCH, 0, 0, 0, 0, 0, 0, 0, 0)
+        return
+
+    lat, lon, yaw = pose['lat'], pose['lon'], pose['yaw']
+    drone_status[drone_name] = 'returning_to_launch'
+    drone.set_mode('GUIDED')
+
+    timeout = time.time() + RTL_TIMEOUT_SECONDS
+    while time.time() < timeout:
+        send_pos(drone, lat, lon, cruise_alt['value'])
+        if drone_name in drones and haversine(drones[drone_name][0], drones[drone_name][1], lat, lon) < 1.5:
+            break
+        time.sleep(0.3)
+
+    drone_status[drone_name] = 'landing'
+    set_yaw(drone, yaw)
+    time.sleep(2)   # give it a moment to rotate onto heading before touchdown
+    land_drone(drone, lat, lon, yaw)
+
+    timeout = time.time() + LAND_TIMEOUT_SECONDS
+    while drone_alt.get(drone_name, 99) > 0.3 and time.time() < timeout:
+        time.sleep(0.5)
+    drone_status[drone_name] = 'idle'
+
 def run_mission(drone, path, drone_name):
     cells = state['cells']
     idx = 0
+    drone_status[drone_name] = 'mission'
     while mission_running['active']:
+        if battery_swap_flags.get(drone_name):
+            battery_swap_routine(drone, drone_name)
+            continue
+
         cell = cells[path[idx]]
         t_lat=(cell[0]+cell[2])/2; t_lon=(cell[1]+cell[3])/2
-        while mission_running['active']:
+        reached = False
+        while mission_running['active'] and not battery_swap_flags.get(drone_name):
             send_pos(drone,t_lat,t_lon,cruise_alt['value'])
             if drone_name in drones:
                 if haversine(drones[drone_name][0],drones[drone_name][1],t_lat,t_lon)<1.5:
+                    reached = True
                     break
             time.sleep(0.3)
-        idx=(idx+1)%len(path)
+        if reached:
+            idx=(idx+1)%len(path)
+    drone_status[drone_name] = 'idle'
 
 def mav_thread():
     connections = []
@@ -197,6 +360,9 @@ def mav_thread():
             msg = drone.recv_match(type='GLOBAL_POSITION_INT', blocking=False)
             if msg:
                 drones[name] = (msg.lat/1e7, msg.lon/1e7)
+                drone_alt[name] = msg.relative_alt/1000.0
+                if msg.hdg != 65535:
+                    drone_heading[name] = msg.hdg/100.0
                 last_seen[name] = time.time()
                 if state['phase'] == 'ready':
                     for i,(la,lo,la2,lo2) in enumerate(state['cells']):
@@ -224,7 +390,7 @@ def load_fence_route():
 def takeoff():
     if 'd1' not in mav: return {'status':'error','msg':'MAVLink not ready'},503
     for i in range(NUM_DRONES):
-        threading.Thread(target=arm_and_takeoff,args=(mav[f'd{i+1}'],5),daemon=True).start()
+        threading.Thread(target=arm_and_takeoff,args=(mav[f'd{i+1}'],DRONE_NAMES[i],5),daemon=True).start()
     return {'status':'ok','msg':f'Arming and climbing to 5m ({NUM_DRONES} drones)'}
 
 @app.route('/set_altitude',methods=['POST'])
@@ -252,15 +418,27 @@ def start_mission():
             args=(mav[f'd{i+1}'],state['paths'][i],DRONE_NAMES[i]),daemon=True).start()
     return {'status':'ok','msg':f'Mission started ({NUM_DRONES} drones)'}
 
+@app.route('/toggle_battery', methods=['POST'])
+def toggle_battery():
+    data = request.json or {}
+    name = data.get('drone')
+    val  = bool(data.get('value'))
+    if name not in DRONE_NAMES:
+        return {'status':'error','msg':'unknown drone'},400
+    battery_swap_flags[name] = val
+    if val:
+        return {'status':'ok','msg':f'{name}: heading to nearest podium for battery swap'}
+    return {'status':'ok','msg':f'{name}: battery swap cancelled'}
+
 @app.route('/rtl',methods=['POST'])
 def rtl():
     if 'd1' not in mav: return {'status':'error','msg':'MAVLink not ready'},503
     mission_running['active']=False
+    for n in DRONE_NAMES:
+        battery_swap_flags[n]=False
     for i in range(NUM_DRONES):
-        mav[f'd{i+1}'].mav.command_long_send(
-            mav[f'd{i+1}'].target_system,mav[f'd{i+1}'].target_component,
-            mavutil.mavlink.MAV_CMD_NAV_RETURN_TO_LAUNCH,0,0,0,0,0,0,0,0)
-    return {'status':'ok','msg':'Mission stopped — RTL sent'}
+        threading.Thread(target=rtl_and_land,args=(mav[f'd{i+1}'],DRONE_NAMES[i]),daemon=True).start()
+    return {'status':'ok','msg':'Mission stopped — returning to arm position'}
 
 @app.route('/stream')
 def stream():
@@ -276,12 +454,15 @@ def stream():
                     'visited':   visited_snap,
                     'drones':    {k:[float(v[0]),float(v[1])] for k,v in drones_snap.items()},
                     'mav_ready': 'd1' in mav,
-                    'online':    online
+                    'online':    online,
+                    'status':        dict(drone_status),
+                    'battery_swap':  dict(battery_swap_flags),
                 }
             except Exception as e:
                 print(f'SSE build error: {e}')
                 data = {'phase': state.get('phase','waiting'), 'visited': {},
-                        'drones': {}, 'mav_ready': 'd1' in mav, 'online': {}}
+                        'drones': {}, 'mav_ready': 'd1' in mav, 'online': {},
+                        'status': {}, 'battery_swap': {}}
             yield f'data: {json.dumps(data)}\n\n'
             time.sleep(0.5)
     resp = Response(gen(), mimetype='text/event-stream')
@@ -330,6 +511,15 @@ HTML = """<!DOCTYPE html>
     .led.on {background:#2ecc71;color:#2ecc71}
     .led.off{background:#555;color:#555;box-shadow:none}
     #droneStatus{display:flex;flex-wrap:wrap;justify-content:center;margin:6px 0}
+    .switch{position:relative;display:inline-block;width:34px;height:18px;margin-left:2px}
+    .switch input{opacity:0;width:0;height:0}
+    .slider{position:absolute;cursor:pointer;top:0;left:0;right:0;bottom:0;
+      background:#555;transition:.25s;border-radius:18px}
+    .slider:before{position:absolute;content:"";height:14px;width:14px;left:2px;bottom:2px;
+      background:white;transition:.25s;border-radius:50%}
+    .switch input:checked + .slider{background:#e67e22}
+    .switch input:checked + .slider:before{transform:translateX(16px)}
+    .statlbl{font-size:10px;color:#f39c12;font-weight:normal;white-space:nowrap}
   </style>
 </head>
 <body>
@@ -375,14 +565,20 @@ HTML = """<!DOCTYPE html>
   var W=640,H=640,PAD=55;
   var minLat,maxLat,minLon,maxLon;
 
-  // build drone indicators dynamically
+  // build drone indicators dynamically (led, name, online label, battery-swap switch, status)
   (function(){
     var ds=document.getElementById('droneStatus');
     NAMES.forEach(function(name,i){
       var d=document.createElement('div'); d.className='drone-indicator';
-      d.innerHTML='<span class="led off" id="led_'+name+'"></span>'+
+      d.innerHTML=
+        '<span class="led off" id="led_'+name+'"></span>'+
         '<span style="color:'+COLORS[i]+'">D'+(i+1)+'</span>'+
-        '<span id="lbl_'+name+'" style="color:#888;font-size:11px">offline</span>';
+        '<span id="lbl_'+name+'" style="color:#888;font-size:11px">offline</span>'+
+        '<label class="switch" title="Toggle for battery swap">'+
+          '<input type="checkbox" id="bat_'+name+'" onchange="toggleBattery(\\''+name+'\\',this.checked)">'+
+          '<span class="slider"></span>'+
+        '</label>'+
+        '<span class="statlbl" id="statlbl_'+name+'"></span>';
       ds.appendChild(d);
     });
   })();
@@ -449,10 +645,15 @@ HTML = """<!DOCTYPE html>
         drawArrow(ctx,cx(path[i]),cy(path[i]),cx(path[i+1]),cy(path[i+1]),col);
     });
 
-    // fence
+    // fence + podium markers at each corner
     ctx.beginPath();ctx.moveTo(tx(fence[0][1]),ty(fence[0][0]));
     fence.forEach(p=>ctx.lineTo(tx(p[1]),ty(p[0])));
     ctx.closePath();ctx.strokeStyle='yellow';ctx.lineWidth=2;ctx.stroke();ctx.lineWidth=1;
+    fence.forEach(function(p){
+      ctx.beginPath();ctx.arc(tx(p[1]),ty(p[0]),5,0,2*Math.PI);
+      ctx.fillStyle='rgba(200,200,200,0.9)';ctx.fill();
+      ctx.strokeStyle='#e67e22';ctx.stroke();
+    });
 
     // drone dots
     Object.entries(dr).forEach(function([name,pos]){
@@ -514,6 +715,9 @@ HTML = """<!DOCTYPE html>
       if(d.status!='ok'){btn.disabled=false;btn.innerText='START MISSION';}
     });
   }
+  function toggleBattery(name,checked){
+    post('/toggle_battery',{drone:name,value:checked}).then(d=>status(d.msg));
+  }
   var rtlActive=false;
   function doRTL(){
     rtlActive=!rtlActive;
@@ -523,6 +727,11 @@ HTML = """<!DOCTYPE html>
       post('/rtl').then(d=>status(d.msg));
       var sb=document.getElementById('startBtn');
       sb.disabled=false;sb.innerText='START MISSION';
+      // RTL clears all battery-swap flags server-side; reflect that in the switches
+      NAMES.forEach(function(name){
+        var bat=document.getElementById('bat_'+name);
+        if(bat) bat.checked=false;
+      });
     } else { btn.style.background='#8e44ad';btn.innerText='RTL';status('RTL cancelled'); }
   }
 
@@ -540,6 +749,15 @@ HTML = """<!DOCTYPE html>
       var lbl=document.getElementById('lbl_'+name);
       if(led){ led.className='led '+(on?'on':'off');
         lbl.innerText=on?'online':'offline';lbl.style.color=on?'#2ecc71':'#888'; }
+
+      var st=d.status&&d.status[name];
+      var statlbl=document.getElementById('statlbl_'+name);
+      if(statlbl){
+        statlbl.innerText=(st&&st!=='mission'&&st!=='idle')?st.replace(/_/g,' '):'';
+      }
+
+      var bat=document.getElementById('bat_'+name);
+      if(bat&&d.battery_swap){ bat.checked=!!d.battery_swap[name]; }
     });
 
     if(d.phase=='ready'&&cells.length>0){
