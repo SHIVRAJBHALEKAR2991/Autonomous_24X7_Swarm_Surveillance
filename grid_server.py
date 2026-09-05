@@ -1,6 +1,6 @@
 from flask import Flask, Response, render_template_string, request
 from pymavlink import mavutil
-import argparse, math, json, threading, time, subprocess, tempfile, os
+import argparse, math, json, threading, time, subprocess, tempfile, os, random
 
 def parse_args():
     p = argparse.ArgumentParser()
@@ -181,6 +181,38 @@ def spawn_fence_in_gazebo(poly):
   </model></sdf>""")
     print("Fence spawned in Gazebo")
 
+# ── gazebo random obstacle spawner ─────────────────────────────────────────
+OBSTACLE_MIN_HEIGHT = 1.5   # metres
+OBSTACLE_MAX_HEIGHT = 6.0
+OBSTACLE_MIN_RADIUS = 0.3
+OBSTACLE_MAX_RADIUS = 0.8
+
+def random_point_in_poly(poly):
+    lats=[p[0] for p in poly]; lons=[p[1] for p in poly]
+    while True:
+        lat=random.uniform(min(lats),max(lats))
+        lon=random.uniform(min(lons),max(lons))
+        if pip(lat,lon,poly):
+            return lat,lon
+
+def spawn_obstacles_in_gazebo(poly, n):
+    for i in range(n):
+        lat,lon = random_point_in_poly(poly)
+        x,y = gps_to_gz(lat,lon)
+        h = random.uniform(OBSTACLE_MIN_HEIGHT, OBSTACLE_MAX_HEIGHT)
+        r = random.uniform(OBSTACLE_MIN_RADIUS, OBSTACLE_MAX_RADIUS)
+        cr,cg,cb = random.uniform(0.1,1.0),random.uniform(0.1,1.0),random.uniform(0.1,1.0)
+        spawn_sdf(f"""<?xml version='1.0'?><sdf version='1.9'>
+  <model name='obstacle_{i}'><static>1</static>
+    <pose>{x:.4f} {y:.4f} {h/2:.4f} 0 0 0</pose>
+    <link name='link'><visual name='v'>
+      <geometry><cylinder><radius>{r:.3f}</radius><length>{h:.3f}</length></cylinder></geometry>
+      <material><ambient>{cr:.3f} {cg:.3f} {cb:.3f} 1</ambient>
+        <diffuse>{cr:.3f} {cg:.3f} {cb:.3f} 1</diffuse></material>
+    </visual></link>
+  </model></sdf>""")
+    print(f"{n} obstacles spawned in Gazebo")
+
 # ── fence loading (called from /load_fence route) ─────────────────────────
 def load_fence():
     poly   = parse_fence(FENCE_FILE)
@@ -189,7 +221,10 @@ def load_fence():
     paths  = [snake_path(z, cells) for z in zones]
     state.update({'phase':'ready','poly':poly,'cells':cells,
                   'zones':zones,'paths':paths})
-    threading.Thread(target=spawn_fence_in_gazebo, args=(poly,), daemon=True).start()
+    def spawn_world():
+        spawn_fence_in_gazebo(poly)
+        spawn_obstacles_in_gazebo(poly, NUM_DRONES * 8)
+    threading.Thread(target=spawn_world, daemon=True).start()
     sizes = [len(z) for z in zones]
     print(f"Fence loaded: {len(cells)} cells  zones={sizes}")
 
