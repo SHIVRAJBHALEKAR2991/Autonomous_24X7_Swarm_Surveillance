@@ -31,6 +31,9 @@ for i in $(seq 2 $N); do
     # depth camera topic
     sed -i "s|<topic>drone_depth</topic>|<topic>drone${i}_depth</topic>|g" \
         "${MODEL_DIR}/model.sdf"
+    # lidar topic
+    sed -i "s|<topic>drone_lidar/scan</topic>|<topic>drone${i}_lidar/scan</topic>|g" \
+        "${MODEL_DIR}/model.sdf"
     # gimbal topics
     sed -i "s|/gimbal/cmd_roll|/gimbal${i}/cmd_roll|g"   "${MODEL_DIR}/model.sdf"
     sed -i "s|/gimbal/cmd_pitch|/gimbal${i}/cmd_pitch|g" "${MODEL_DIR}/model.sdf"
