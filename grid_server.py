@@ -1,6 +1,9 @@
 from flask import Flask, Response, render_template_string, request
 from pymavlink import mavutil
-import argparse, math, json, threading, time, subprocess, tempfile, os, random
+import argparse, math, json, threading, time, os, random
+
+from swarm_common.geo import haversine_m, gps_to_gz as _gps_to_gz
+from swarm_common.gazebo import spawn_sdf as _spawn_sdf
 
 def parse_args():
     p = argparse.ArgumentParser()
@@ -109,16 +112,10 @@ def snake_path(indices, cells):
 
 # ── gazebo fence spawner ───────────────────────────────────────────────────
 def gps_to_gz(lat,lon):
-    return ((lon-ORIGIN_LON)*111320*math.cos(math.radians(ORIGIN_LAT)),
-            (lat-ORIGIN_LAT)*111320)
+    return _gps_to_gz(lat, lon, ORIGIN_LAT, ORIGIN_LON)
 
 def spawn_sdf(sdf_str):
-    with tempfile.NamedTemporaryFile(mode='w',suffix='.sdf',delete=False) as f:
-        f.write(sdf_str); fname=f.name
-    subprocess.run(['gz','service','-s',f'/world/{WORLD_NAME}/create',
-        '--reqtype','gz.msgs.EntityFactory','--reptype','gz.msgs.Boolean',
-        '--timeout','5000','--req',f'sdf_filename: "{fname}"'],capture_output=True)
-    time.sleep(0.5); os.unlink(fname)
+    _spawn_sdf(WORLD_NAME, sdf_str)
 
 def ensure_aruco_marker(marker_id,size_px=600):
     path=os.path.join(ARUCO_DIR,f'marker_{marker_id}.png')
@@ -249,10 +246,7 @@ def set_speed(drone, spd):
     drone.mav.command_long_send(drone.target_system,drone.target_component,
         mavutil.mavlink.MAV_CMD_DO_CHANGE_SPEED,0,1,spd,-1,0,0,0,0)
 
-def haversine(la1,lo1,la2,lo2):
-    R=6371000; dlat=math.radians(la2-la1); dlon=math.radians(lo2-lo1)
-    a=math.sin(dlat/2)**2+math.cos(math.radians(la1))*math.cos(math.radians(la2))*math.sin(dlon/2)**2
-    return R*2*math.atan2(math.sqrt(a),math.sqrt(1-a))
+haversine = haversine_m
 
 def send_pos(drone,lat,lon,alt):
     drone.mav.set_position_target_global_int_send(

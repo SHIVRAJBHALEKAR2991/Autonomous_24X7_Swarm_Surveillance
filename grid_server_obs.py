@@ -39,6 +39,8 @@ from pymavlink import mavutil
 import gz.transport13 as transport
 from gz.msgs10.pointcloud_packed_pb2 import PointCloudPacked
 
+from swarm_common.lidar import parse_pointcloud
+
 import grid_server as gs
 
 LIDAR_TOPIC = "/drone_lidar/scan/points"
@@ -51,24 +53,6 @@ N_SECTORS = 72
 SECTOR_DEG = 360.0 / N_SECTORS
 OA_MIN_RANGE_CM = 10     # matches the lidar's <range><min> of 0.1m
 OA_MAX_RANGE_CM = 2500   # matches the lidar's <range><max> of 25m
-
-
-def parse_pointcloud(msg: PointCloudPacked) -> np.ndarray:
-    offsets = {f.name: f.offset for f in msg.field}
-    if not {"x", "y", "z"} <= offsets.keys():
-        return np.empty((0, 3), dtype=np.float32)
-
-    point_step = msg.point_step
-    n_points = len(msg.data) // point_step if point_step else 0
-    if n_points == 0:
-        return np.empty((0, 3), dtype=np.float32)
-
-    rows = np.frombuffer(msg.data, dtype=np.uint8).reshape(n_points, point_step)
-    xyz = np.stack([
-        rows[:, offsets[a]:offsets[a] + 4].copy().view(np.float32).ravel()
-        for a in ("x", "y", "z")
-    ], axis=1)
-    return xyz[np.isfinite(xyz).all(axis=1)]
 
 
 def to_sectors(points: np.ndarray) -> np.ndarray:
