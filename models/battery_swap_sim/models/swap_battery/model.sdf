@@ -1,0 +1,19 @@
+<?xml version="1.0"?>
+<sdf version="1.9">
+  <model name="swap_battery">
+    <link name="battery_link">
+      <pose>0 0 0 0 0 0</pose>
+      <inertial><mass>0.25</mass><inertia><ixx>0.000377604</ixx><ixy>0</ixy><ixz>0</ixz><iyy>0.000194271</iyy><iyz>0</iyz><izz>0.000520833</izz></inertia></inertial>
+      <visual name="battery_link_v0"><pose>0 0 0 0 0 0</pose><geometry><box><size>0.09 0.13 0.035</size></box></geometry><material><ambient>0.054 0.054 0.063 1</ambient><diffuse>0.12 0.12 0.14 1</diffuse><specular>0.55 0.55 0.55 1</specular><pbr><metal><metalness>0.3</metalness><roughness>0.4</roughness></metal></pbr></material></visual>
+      <collision name="battery_link_c0"><pose>0 0 0 0 0 0</pose><geometry><box><size>0.09 0.13 0.035</size></box></geometry><surface><friction><ode><mu>0.8</mu><mu2>0.8</mu2></ode><bullet><friction>0.8</friction><friction2>0.8</friction2></bullet></friction></surface></collision>
+      <visual name="battery_link_v1"><pose>0 0 0 0 0 0</pose><geometry><box><size>0.0905 0.05 0.0355</size></box></geometry><material><ambient>0.045 0.3375 0.1575 1</ambient><diffuse>0.1 0.75 0.35 1</diffuse><specular>0.45 0.45 0.45 1</specular><pbr><metal><metalness>0.1</metalness><roughness>0.4</roughness></metal></pbr></material></visual>
+      <visual name="battery_link_v2"><pose>0 0.061 0 0 0 0</pose><geometry><box><size>0.0905 0.008 0.0355</size></box></geometry><material><ambient>0.0225 0.0225 0.027 1</ambient><diffuse>0.05 0.05 0.06 1</diffuse><specular>0.55 0.55 0.55 1</specular><pbr><metal><metalness>0.3</metalness><roughness>0.35</roughness></metal></pbr></material></visual>
+      <visual name="battery_link_v3"><pose>0 -0.061 0 0 0 0</pose><geometry><box><size>0.0905 0.008 0.0355</size></box></geometry><material><ambient>0.0225 0.0225 0.027 1</ambient><diffuse>0.05 0.05 0.06 1</diffuse><specular>0.55 0.55 0.55 1</specular><pbr><metal><metalness>0.3</metalness><roughness>0.35</roughness></metal></pbr></material></visual>
+      <visual name="battery_link_v4"><pose>0.03 0.04 0.0178 0 0 0</pose><geometry><box><size>0.008 0.008 0.001</size></box></geometry><material><ambient>0.045 0.45 0.135 1</ambient><diffuse>0.1 1 0.3 1</diffuse><specular>0.4 0.4 0.4 1</specular><emissive>0.1 0.9 0.2 1</emissive><pbr><metal><metalness>0.0</metalness><roughness>0.3</roughness></metal></pbr></material></visual>
+      <visual name="battery_link_v5"><pose>-0.022 -0.0655 0 0 0 0</pose><geometry><box><size>0.015 0.002 0.008</size></box></geometry><material><ambient>0.3825 0.225 0.1125 1</ambient><diffuse>0.85 0.5 0.25 1</diffuse><specular>0.9 0.9 0.9 1</specular><pbr><metal><metalness>1.0</metalness><roughness>0.25</roughness></metal></pbr></material></visual>
+      <visual name="battery_link_v6"><pose>-0.022 0.0655 0 0 0 0</pose><geometry><box><size>0.015 0.002 0.008</size></box></geometry><material><ambient>0.3825 0.225 0.1125 1</ambient><diffuse>0.85 0.5 0.25 1</diffuse><specular>0.9 0.9 0.9 1</specular><pbr><metal><metalness>1.0</metalness><roughness>0.25</roughness></metal></pbr></material></visual>
+      <visual name="battery_link_v7"><pose>0.022 -0.0655 0 0 0 0</pose><geometry><box><size>0.015 0.002 0.008</size></box></geometry><material><ambient>0.3825 0.225 0.1125 1</ambient><diffuse>0.85 0.5 0.25 1</diffuse><specular>0.9 0.9 0.9 1</specular><pbr><metal><metalness>1.0</metalness><roughness>0.25</roughness></metal></pbr></material></visual>
+      <visual name="battery_link_v8"><pose>0.022 0.0655 0 0 0 0</pose><geometry><box><size>0.015 0.002 0.008</size></box></geometry><material><ambient>0.3825 0.225 0.1125 1</ambient><diffuse>0.85 0.5 0.25 1</diffuse><specular>0.9 0.9 0.9 1</specular><pbr><metal><metalness>1.0</metalness><roughness>0.25</roughness></metal></pbr></material></visual>
+    </link>
+  </model>
+</sdf>

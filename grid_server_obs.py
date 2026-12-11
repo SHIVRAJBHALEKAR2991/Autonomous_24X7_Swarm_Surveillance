@@ -1,37 +1,40 @@
-"""grid_server.py + lidar-based obstacle avoidance for the single-drone case.
+"""grid_server.py + lidar-based obstacle avoidance for every drone.
 
-Run exactly like grid_server.py: `python grid_server_obs.py 1`
+Run exactly like grid_server.py: `python grid_server_obs.py 3 --port 50001`
 
-grid_server's mission loop already navigates by continuously streaming
-GUIDED position targets (send_pos -> SET_POSITION_TARGET_GLOBAL_INT), so
-ArduCopter's own Object Avoidance (OA_TYPE=BendyRuler) can transparently
-reroute those targets around obstacles -- nothing in the mission loop
-itself needs to change. This file only adds:
+For each drone n (SITL instance n-1) this adds, on top of grid_server:
 
-  1. A bridge that reads the drone's gpu_lidar point cloud from Gazebo
-     (/drone_lidar/scan/points) and republishes it as the 72-sector
-     OBSTACLE_DISTANCE MAVLink message ArduCopter's proximity library
-     expects. Data is only forwarded while the drone's current GPS
-     position is inside the loaded geofence polygon (state['poly'] from
-     grid_server's /load_fence) -- outside it, PRX1 goes stale/NoData,
-     which is intentional (avoidance is scoped to the mission area).
-  2. The OA / proximity parameters needed for the autopilot to actually
-     use that data.
+  1. A lidar feed into ArduPilot: the drone's gpu_lidar point cloud from
+     Gazebo (/drone_lidar/scan/points for drone 1, /droneN_lidar/scan/points
+     for N>=2, see setup_sim.sh) is flattened into the 72-sector
+     OBSTACLE_DISTANCE message and streamed at 5 Hz over the drone's own
+     SERIAL1 TCP port (5762 + (n-1)*10). This keeps PRX1 healthy, so arming
+     no longer fails on "PRX1: No Data". Real ranges are only sent while the
+     drone is inside the loaded geofence; outside it (or before a fence is
+     loaded) it reports "no obstacles", so avoidance is scoped to the
+     mission area.
 
-PRX1_TYPE historically requires an autopilot reboot to take effect (the
-proximity backend is instantiated at boot). If avoidance doesn't engage
-on first run, reboot the SITL instance once params are set and rerun.
+  2. Companion-side steering: GUIDED position targets
+     (SET_POSITION_TARGET_GLOBAL_INT, which is all grid_server sends) drive
+     ArduCopter's pos_control directly and bypass its own OA/BendyRuler (see
+     waypoint_follower_obs.py). So grid_server.send_pos is wrapped: inside
+     the geofence and at cruise altitude, if the lidar shows the way to the
+     target blocked, the drone is sent a short step toward the nearest clear
+     heading instead -- the same planner forest_mission.py uses. With a clear
+     path the original target goes out unchanged.
 
 Needs gz.transport13 / gz.msgs10 (system dist-packages, e.g. via a venv
 created with --system-site-packages) in addition to grid_server's own
-dependencies.
+dependencies. Don't run forest_mission.py at the same time: it uses the
+same SERIAL1 ports.
 """
 
 import os
-os.environ.setdefault('MAVLINK20', '1')
+os.environ.setdefault('MAVLINK20', '1')   # needed for obstacle_distance_send
 
 import threading
 import time
+import traceback
 
 import numpy as np
 from pymavlink import mavutil
@@ -40,127 +43,150 @@ import gz.transport13 as transport
 from gz.msgs10.pointcloud_packed_pb2 import PointCloudPacked
 
 import grid_server as gs
+import forest_mission as fm   # lidar sectoring + local planner, no side effects on import
 
-LIDAR_TOPIC = "/drone_lidar/scan/points"
-# Dedicated link for the lidar bridge -- deliberately NOT gs.mav['d1'], which
-# grid_server's own mav_thread() reads from continuously on another thread;
-# sharing that connection let obstacle_distance_send() fail silently (the
-# gz-transport callback wrapper swallows Python exceptions raised inside it).
-LIDAR_BRIDGE_CONNECTION = 'tcp:127.0.0.1:5762'
-N_SECTORS = 72
-SECTOR_DEG = 360.0 / N_SECTORS
-OA_MIN_RANGE_CM = 10     # matches the lidar's <range><min> of 0.1m
-OA_MAX_RANGE_CM = 2500   # matches the lidar's <range><max> of 25m
+BASE_PRX_TCP_PORT = 5762      # SITL SERIAL1 of instance 0; +PORT_STEP per instance
+BRIDGE_SOURCE_SYSTEM = 200    # + drone index, so each bridge has its own sysid
+FEED_PERIOD_S = 0.2           # PRX1 goes stale after ~500 ms without data
+OA_MIN_RANGE_CM = 10          # matches the lidar's <range><min> of 0.1 m
+OA_MAX_RANGE_CM = 2500        # matches the lidar's <range><max> of 25 m
+MIN_AVOID_ALT_FRACTION = 0.8  # below this share of cruise alt (takeoff/landing) the planner stays out
+                              # of the way -- near the ground the lidar sees clutter everywhere
 
-
-def parse_pointcloud(msg: PointCloudPacked) -> np.ndarray:
-    offsets = {f.name: f.offset for f in msg.field}
-    if not {"x", "y", "z"} <= offsets.keys():
-        return np.empty((0, 3), dtype=np.float32)
-
-    point_step = msg.point_step
-    n_points = len(msg.data) // point_step if point_step else 0
-    if n_points == 0:
-        return np.empty((0, 3), dtype=np.float32)
-
-    rows = np.frombuffer(msg.data, dtype=np.uint8).reshape(n_points, point_step)
-    xyz = np.stack([
-        rows[:, offsets[a]:offsets[a] + 4].copy().view(np.float32).ravel()
-        for a in ("x", "y", "z")
-    ], axis=1)
-    return xyz[np.isfinite(xyz).all(axis=1)]
+sectors = {name: fm.LidarSectors() for name in gs.DRONE_NAMES}
 
 
-def to_sectors(points: np.ndarray) -> np.ndarray:
-    """Flatten an (N,3) lidar-frame cloud into 72 OBSTACLE_DISTANCE sectors (cm)."""
-    distances = np.full(N_SECTORS, 65535, dtype=np.uint16)
-    if points.shape[0] == 0:
-        return distances
-
-    x, y = points[:, 0], points[:, 1]
-    ranges_cm = np.hypot(x, y) * 100.0
-
-    # Gazebo's link frame here is FLU (y = left); OBSTACLE_DISTANCE sectors
-    # are indexed clockwise like a compass bearing (FRD, y = right), so the
-    # y sign has to flip before computing azimuth.
-    azimuth_deg = (-np.degrees(np.arctan2(y, x))) % 360.0
-    sector_idx = (azimuth_deg / SECTOR_DEG).astype(int) % N_SECTORS
-
-    in_range = (ranges_cm >= OA_MIN_RANGE_CM) & (ranges_cm <= OA_MAX_RANGE_CM)
-    for sector, rng in zip(sector_idx[in_range], ranges_cm[in_range]):
-        if rng < distances[sector]:
-            distances[sector] = int(rng)
-    return distances
-
-
-def configure_oa_params(drone):
-    for name, value in [
-        ('PRX1_TYPE', 2),       # MAVLink proximity backend
-        ('OA_TYPE', 1),         # BendyRuler path planning
-        ('OA_BR_LOOKAHEAD', 15),
-        ('AVOID_ENABLE', 3),    # fence + proximity simple avoidance
-    ]:
-        drone.param_set_send(name, float(value))
-    print("OA/proximity params sent (PRX1_TYPE may need an autopilot reboot to take effect)")
-
-
-def drone_in_geofence(drone_name='drone1'):
+def drone_in_geofence(name):
     poly = gs.state.get('poly')
-    pos = gs.drones.get(drone_name)
+    pos = gs.drones.get(name)
     if not poly or not pos:
         return False
     return gs.pip(pos[0], pos[1], poly)
 
 
-def start_lidar_bridge():
-    link = mavutil.mavlink_connection(LIDAR_BRIDGE_CONNECTION, source_system=243)
-    link.wait_heartbeat(timeout=10)
-    print(f"Lidar bridge connected to FC on {LIDAR_BRIDGE_CONNECTION}")
+# ── 1. lidar -> ArduPilot proximity feed ─────────────────────────────────
+def to_obstacle_distance_cm(sectors_m):
+    cm = sectors_m * 100.0
+    valid = (cm >= OA_MIN_RANGE_CM) & (cm <= OA_MAX_RANGE_CM)
+    return np.where(valid, cm, 65535).astype(np.uint16).tolist()
 
-    node = transport.Node()
-    was_inside = [False]
 
-    def on_cloud(msg):
+def configure_oa_params(link):
+    for name, value in [
+        ('PRX1_TYPE', 2),       # MAVLink proximity backend
+        ('OA_TYPE', 1),         # BendyRuler (only acts on wpnav-driven modes)
+        ('OA_BR_LOOKAHEAD', 15),
+        ('AVOID_ENABLE', 3),    # fence + proximity simple avoidance
+    ]:
+        link.param_set_send(name, float(value))
+
+
+def run_lidar_feed(index):
+    name = gs.DRONE_NAMES[index]
+    n = index + 1
+    topic = f'/{fm.lidar_topic_for_drone(n)}/points'
+    port = BASE_PRX_TCP_PORT + index * gs.PORT_STEP
+
+    node = transport.Node()   # must stay referenced or the subscription is GC'd
+    if not node.subscribe(PointCloudPacked, topic, sectors[name].on_cloud):
+        print(f"[{name}] Failed to subscribe to {topic} -- no lidar for this drone")
+        return
+    print(f"[{name}] Subscribed to {topic}")
+
+    # Own link per drone: sharing gs.mav's connection with mav_thread()
+    # made obstacle_distance_send fail silently in an earlier version.
+    while True:
         try:
-            inside = drone_in_geofence()
-            if inside != was_inside[0]:
-                print(f"Lidar avoidance {'ENABLED (inside geofence)' if inside else 'DISABLED (outside geofence)'}")
-                was_inside[0] = inside
+            link = mavutil.mavlink_connection(f'tcp:127.0.0.1:{port}',
+                                              source_system=BRIDGE_SOURCE_SYSTEM + index)
+            link.wait_heartbeat(timeout=10)
+            break
+        except Exception as e:
+            print(f"[{name}] Waiting for SITL on tcp:{port} ({e})")
+            time.sleep(2)
+    configure_oa_params(link)
+    print(f"[{name}] Lidar feed connected on tcp:{port}")
 
-            # Keep sending continuously either way -- PRX1 needs a message at
-            # least every 500ms or it goes stale/NoData, which blocks arming.
-            # Outside the fence we report "no obstacles anywhere" instead of
-            # real lidar data, so BendyRuler stays inert until the mission
-            # area is actually entered.
-            if inside:
-                distances = to_sectors(parse_pointcloud(msg))
-            else:
-                distances = np.full(N_SECTORS, 65535, dtype=np.uint16)
+    no_obstacles = [65535] * fm.N_SECTORS
+    was_inside = False
+    while True:
+        try:
+            inside = drone_in_geofence(name)
+            if inside != was_inside:
+                print(f"[{name}] Lidar avoidance {'ENABLED (inside geofence)' if inside else 'DISABLED (outside geofence)'}")
+                was_inside = inside
+            distances = to_obstacle_distance_cm(sectors[name].get()) if inside else no_obstacles
             link.mav.obstacle_distance_send(
                 int(time.time() * 1e6),
                 mavutil.mavlink.MAV_DISTANCE_SENSOR_LASER,
-                distances.tolist(),
-                0,
-                OA_MIN_RANGE_CM,
-                OA_MAX_RANGE_CM,
-                increment_f=SECTOR_DEG,
+                distances, 0, OA_MIN_RANGE_CM, OA_MAX_RANGE_CM,
+                increment_f=fm.SECTOR_DEG,
                 frame=mavutil.mavlink.MAV_FRAME_BODY_FRD)
+            while link.recv_msg() is not None:   # drain telemetry so the socket doesn't back up
+                pass
         except Exception:
-            import traceback
             traceback.print_exc()
-
-    if not node.subscribe(PointCloudPacked, LIDAR_TOPIC, on_cloud):
-        raise RuntimeError(f"Failed to subscribe to {LIDAR_TOPIC}")
-    print(f"Lidar bridge subscribed to {LIDAR_TOPIC}")
-    return node, link   # keep both referenced so they aren't garbage-collected
+        time.sleep(FEED_PERIOD_S)
 
 
-def wait_for_drone_then_bridge():
-    while 'd1' not in gs.mav:
-        time.sleep(0.2)
-    configure_oa_params(gs.mav['d1'])
-    _keepalive = start_lidar_bridge()   # must stay referenced or the Node gets GC'd
-    threading.Event().wait()
+# ── 2. steer grid_server's position targets around obstacles ────────────
+_original_send_pos = gs.send_pos
+_last_state = {}
+
+
+def drone_name_for(conn):
+    for key, c in list(gs.mav.items()):
+        if c is conn:
+            return f'drone{key[1:]}'
+    return None
+
+
+def avoiding_target(name, t_lat, t_lon, alt):
+    """Return (lat, lon) to actually send this cycle."""
+    pos = gs.drones.get(name)
+    heading = gs.drone_heading.get(name)
+    if (pos is None or heading is None
+            or gs.drone_alt.get(name, 0.0) < MIN_AVOID_ALT_FRACTION * alt
+            or not drone_in_geofence(name)):
+        return t_lat, t_lon
+
+    lat, lon = pos
+    dist = fm.haversine_m(lat, lon, t_lat, t_lon)
+    if dist < fm.ARRIVAL_RADIUS_M:
+        return t_lat, t_lon
+
+    desired = (fm.bearing_deg(lat, lon, t_lat, t_lon) - heading) % 360.0
+    safe = fm.choose_heading(sectors[name].get(), desired)
+
+    if safe is None:
+        state = 'boxed in on all sides -- holding position'
+        result = (lat, lon)
+    elif safe == desired:
+        state = None
+        result = (t_lat, t_lon)
+    else:
+        state = 'obstacle ahead -- detouring'
+        result = fm.project(lat, lon, (safe + heading) % 360.0, min(fm.STEP_DISTANCE_M, dist))
+
+    if state != _last_state.get(name):
+        print(f"[{name}] {state or 'path clear -- back on course'}")
+        _last_state[name] = state
+    return result
+
+
+def send_pos_with_avoidance(drone, lat, lon, alt):
+    name = drone_name_for(drone)
+    if name in sectors:
+        try:
+            lat, lon = avoiding_target(name, lat, lon, alt)
+        except Exception:
+            traceback.print_exc()
+    _original_send_pos(drone, lat, lon, alt)
+
+
+# grid_server's mission / RTL / battery-swap loops look send_pos up as a
+# module global on every call, so rebinding it here reroutes all of them.
+gs.send_pos = send_pos_with_avoidance
 
 
 if __name__ == '__main__':
@@ -168,5 +194,6 @@ if __name__ == '__main__':
     import sys
     signal.signal(signal.SIGINT, lambda s, f: sys.exit(0))
 
-    threading.Thread(target=wait_for_drone_then_bridge, daemon=True).start()
-    gs.app.run(port=5000, debug=False, use_reloader=False, threaded=True)
+    for i in range(gs.NUM_DRONES):
+        threading.Thread(target=run_lidar_feed, args=(i,), daemon=True).start()
+    gs.app.run(port=gs.WEB_PORT, debug=False, use_reloader=False, threaded=True)

@@ -6,6 +6,8 @@ def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument('num_drones', nargs='?', type=int, default=8,
                     help='Number of drones (default: 8)')
+    p.add_argument('--port', type=int, default=5000,
+                    help='Web UI port (default: 5000)')
     return p.parse_args()
 
 FENCE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'area.txt')
@@ -13,7 +15,9 @@ ARUCO_DIR  = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'assets', 
 WORLD_NAME = 'iris_runway'
 ORIGIN_LAT = -35.363262
 ORIGIN_LON  = 149.165237
-NUM_DRONES  = parse_args().num_drones
+ARGS        = parse_args()
+NUM_DRONES  = ARGS.num_drones
+WEB_PORT    = ARGS.port
 
 DRONE_NAMES = [f'drone{i+1}' for i in range(NUM_DRONES)]
 BASE_PORT   = 14550
@@ -820,4 +824,4 @@ def index():
 if __name__ == '__main__':
     import signal,sys
     signal.signal(signal.SIGINT,lambda s,f:sys.exit(0))
-    app.run(port=5000,debug=False,use_reloader=False,threaded=True)
+    app.run(port=WEB_PORT,debug=False,use_reloader=False,threaded=True)

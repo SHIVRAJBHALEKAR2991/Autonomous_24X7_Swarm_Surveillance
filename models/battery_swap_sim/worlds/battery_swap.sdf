@@ -1,0 +1,87 @@
+<?xml version="1.0" ?>
+<sdf version="1.9">
+  <world name="battery_swap">
+    <physics name="1ms" type="ignore">
+      <max_step_size>0.001</max_step_size>
+      <real_time_factor>1.0</real_time_factor>
+    </physics>
+
+    <plugin filename="gz-sim-physics-system"
+      name="gz::sim::systems::Physics">
+    </plugin>
+    <plugin
+      filename="gz-sim-sensors-system"
+      name="gz::sim::systems::Sensors">
+      <render_engine>ogre2</render_engine>
+    </plugin>
+    <plugin filename="gz-sim-user-commands-system"
+      name="gz::sim::systems::UserCommands">
+    </plugin>
+    <plugin filename="gz-sim-scene-broadcaster-system"
+      name="gz::sim::systems::SceneBroadcaster">
+    </plugin>
+    <plugin filename="gz-sim-imu-system"
+      name="gz::sim::systems::Imu">
+    </plugin>
+    <plugin filename="gz-sim-navsat-system"
+      name="gz::sim::systems::NavSat">
+    </plugin>
+
+    <scene>
+      <ambient>1.0 1.0 1.0</ambient>
+      <background>0.8 0.8 0.8</background>
+      <sky></sky>
+    </scene>
+
+    <spherical_coordinates>
+      <latitude_deg>-35.363262</latitude_deg>
+      <longitude_deg>149.165237</longitude_deg>
+      <elevation>584</elevation>
+      <heading_deg>0</heading_deg>
+      <surface_model>EARTH_WGS84</surface_model>
+    </spherical_coordinates>
+
+    <light type="directional" name="sun">
+      <cast_shadows>true</cast_shadows>
+      <pose>0 0 10 0 0 0</pose>
+      <diffuse>0.85 0.85 0.85 1</diffuse>
+      <specular>0.4 0.4 0.4 1</specular>
+      <direction>-0.4 0.3 -0.9</direction>
+    </light>
+
+    <model name="ground_plane">
+      <static>true</static>
+      <link name="link">
+        <collision name="collision"><geometry><plane><normal>0 0 1</normal><size>100 100</size></plane></geometry></collision>
+        <visual name="visual"><geometry><plane><normal>0 0 1</normal><size>100 100</size></plane></geometry>
+          <material><ambient>0.35 0.37 0.35 1</ambient><diffuse>0.45 0.48 0.45 1</diffuse></material></visual>
+      </link>
+    </model>
+
+    <include>
+      <uri>model://battery_swap_station</uri>
+      <name>swap_station</name>
+      <pose>0 0 0 0 0 0</pose>
+    </include>
+
+    <include>
+      <uri>model://station_conveyors</uri>
+      <name>station_conveyors</name>
+      <pose>0 0 0 0 0 0</pose>
+    </include>
+
+    <!-- drone parked on the swap pad (legs on the deck at z=0.12) -->
+    <include>
+      <uri>model://iris_with_gimbal</uri>
+      <name>iris</name>
+      <pose>0 0 0.3160 0 0 0</pose>
+    </include>
+
+    <!-- battery_0 starts inside the drone tray, battery_1..4 are stacked in the magazine -->
+    <include><uri>model://swap_battery</uri><name>battery_0</name><pose>0 0 0.2380 0 0 0</pose></include>
+    <include><uri>model://swap_battery</uri><name>battery_1</name><pose>0 -0.455 0.2380 0 0 0</pose></include>
+    <include><uri>model://swap_battery</uri><name>battery_2</name><pose>0 -0.455 0.2735 0 0 0</pose></include>
+    <include><uri>model://swap_battery</uri><name>battery_3</name><pose>0 -0.455 0.3090 0 0 0</pose></include>
+    <include><uri>model://swap_battery</uri><name>battery_4</name><pose>0 -0.455 0.3445 0 0 0</pose></include>
+  </world>
+</sdf>
