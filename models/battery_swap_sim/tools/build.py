@@ -82,6 +82,12 @@ def link(name, pose, inertial, parts, ind="    ", rpy=(0, 0, 0)):
     return (f'{ind}<link name="{name}">\n{ind}  <pose>{f(pose)} {f(rpy)}</pose>\n{ind}  {inertial}\n'
             f'{sdf_parts(parts, name, ind + "  ")}\n{ind}</link>')
 
+def with_raw(link_xml, raw):
+    """Insert raw SDF (a textured visual, a sensor) just before a link's closing tag."""
+    head, close, tail = link_xml.rpartition("</link>")
+    indent = head[len(head.rstrip(" ")):]          # the closing tag's indentation
+    return head.rstrip(" ").rstrip("\n") + raw + "\n" + indent + close + tail
+
 def jpc(joint, topic, ind="    "):
     # use_velocity_commands: joint moves at its <limit><velocity>, effort-limited by <limit><effort>
     return (f'{ind}<plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">\n'
@@ -107,8 +113,37 @@ base = []
 base += [box((0.9, 2.0, DECK), (0, -0.15, DECK / 2), mat="deck", collide=True, mu=0.9)]
 base += [box((0.92, 2.02, 0.02), (0, -0.15, 0.01), mat="orange")]                       # base skirt
 base += [box((0.56, 0.62, 0.002), (0, 0, DECK + 0.001), mat="pad")]                      # landing pad
-base += [box((0.03, 0.22, 0.002), (sx * 0.07, 0, DECK + 0.0025), mat="white") for sx in (-1, 1)]
-base += [box((0.14, 0.03, 0.002), (0, 0, DECK + 0.0025), mat="white")]
+# (the white "H" is gone: the precision-landing ArUco marker below replaces it)
+
+# ---------------------------------------------------------------- precision-landing marker
+# ArUco DICT_4X4_50 (same dictionary grid_server.py uses) id 10: ids 0-3 are already taken by
+# grid_server's fence-corner podium markers. It replaces the old white "H". It can't be a big
+# square at the exact pad centre: the feed rail (y < -0.09) and the catch belt (y > 0.05) both run
+# over the centre line above the deck and would hide it. The free band between them is 0.14 m, so
+# the marker is centred in that band, and the drone's landing camera sits at the same (x, y) offset.
+ARUCO_ID = 10
+ARUCO_BLACK = 0.10                    # black square edge, m (4x4 data + 1-cell border = 6 cells)
+ARUCO_TILE = ARUCO_BLACK * 8 / 6      # + 1-cell white quiet zone on every side
+ARUCO_XY = (0.0, -0.02)               # station frame; y band -0.087..0.047 clears rail and belt
+ARUCO_PNG = f"aruco_4x4_50_id{ARUCO_ID}.png"
+LANDING_CAM_XYZ = (ARUCO_XY[0], ARUCO_XY[1], -0.107)   # drone frame: under the tray floor (-0.100)
+
+def write_aruco_png(path, marker_id, px_per_cell=50):
+    import cv2
+    d = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+    img = cv2.aruco.generateImageMarker(d, marker_id, 6 * px_per_cell)
+    img = cv2.copyMakeBorder(img, px_per_cell, px_per_cell, px_per_cell, px_per_cell,
+                             cv2.BORDER_CONSTANT, value=255)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    cv2.imwrite(path, img)
+
+ARUCO_VISUAL = (
+    f'\n      <!-- precision-landing marker: ArUco DICT_4X4_50 id {ARUCO_ID}, {ARUCO_BLACK * 100:.0f} cm black square -->'
+    f'\n      <visual name="aruco_marker"><pose>{ARUCO_XY[0]} {ARUCO_XY[1]} {DECK + 0.004} 0 0 0</pose>'
+    f'<geometry><box><size>{ARUCO_TILE:.5g} {ARUCO_TILE:.5g} 0.001</size></box></geometry>'
+    f'<material><ambient>1 1 1 1</ambient><diffuse>1 1 1 1</diffuse><specular>0.05 0.05 0.05 1</specular>'
+    f'<pbr><metal><albedo_map>model://battery_swap_station/materials/textures/{ARUCO_PNG}</albedo_map>'
+    f'<metalness>0</metalness><roughness>1</roughness></metal></pbr></material></visual>')
 for sx in (-1, 1):                                                                        # glowing corner marks
     for sy in (-1, 1):
         base += [box((0.08, 0.012, 0.002), (sx * 0.24, sy * 0.30, DECK + 0.0025), mat="cyan_led"),
@@ -272,6 +307,11 @@ GATE_POSE = {"gate_in": (0, -0.0715, -0.0565), "gate_out": (0, 0.0715, -0.0565)}
 gate = [box((0.08, 0.003, 0.030), (0, 0, -0.016), mat="orange", collide=True, mu=0.3),
         cyl(0.0025, 0.084, (0, 0, 0), (0, math.pi / 2, 0), mat="alu")]
 
+# landing camera housing (drone frame, relative to LANDING_CAM_XYZ); lens faces down
+lcam = [box((0.026, 0.026, 0.012), mat="carbon"),
+        cyl(0.007, 0.004, (0, 0, -0.008), mat="rubber"),
+        box((0.016, 0.002, 0.002), (0, 0.012, 0.004), mat="cyan_led")]
+
 # ---------------------------------------------------------------- battery
 battery = [box(BAT, mat="battery", collide=True, mu=0.8),
            box((0.0905, 0.05, 0.0355), mat="green"),
@@ -304,7 +344,7 @@ M = os.path.join(OUT, "models")
 st = ['<?xml version="1.0"?>', '<sdf version="1.9">', '  <model name="battery_swap_station">',
       '    <!-- Frame: origin = centre of the landing pad on the ground. Drone lands at (0, 0) facing +x.',
       '         Battery path: magazine (-y) -> drone tray -> drops onto the catch belt (+y) -> conveyor loop -> magazine top. -->',
-      link("base", (0, 0, 0), box_inertia(50, 0.9, 2.0, 0.12).replace("<inertial>", f"<inertial><pose>0 -0.15 0.06 0 0 0</pose>"), base),
+      with_raw(link("base", (0, 0, 0), box_inertia(50, 0.9, 2.0, 0.12).replace("<inertial>", f"<inertial><pose>0 -0.15 0.06 0 0 0</pose>"), base), ARUCO_VISUAL),
       '    <joint name="base_to_world" type="fixed"><parent>world</parent><child>base</child></joint>',
       '',
       '    <!-- PUSH SLIDE: pushes the bottom magazine battery into the drone tray (0 = retracted) -->',
@@ -338,6 +378,7 @@ st += ['', '    <!-- servo controllers (send gz.msgs.Double on the topics) -->',
        '    <plugin filename="gz-sim-joint-state-publisher-system" name="gz::sim::systems::JointStatePublisher"/>',
        '  </model>', '</sdf>', '']
 write(f"{M}/battery_swap_station/model.sdf", "\n".join(st))
+write_aruco_png(f"{M}/battery_swap_station/materials/textures/{ARUCO_PNG}", ARUCO_ID)
 write(f"{M}/battery_swap_station/model.config",
       model_config("battery_swap_station", "Automatic battery swap station: gravity-stack magazine, push slide, centering clamps, charging tunnel with stop pin."))
 
@@ -383,7 +424,28 @@ tray_block = "\n".join([
            a hair past its limit (gate_in rests at -6e-17 rad) gets locked there by DART and never opens -->
       <axis><xyz>{ax}</xyz><limit><lower>-0.05</lower><upper>1.62</upper><effort>2</effort><velocity>2.5</velocity></limit>
         <dynamics><damping>0.002</damping></dynamics></axis>
-    </joint>''' for g, ax in (("gate_in", "-1 0 0"), ("gate_out", "1 0 0"))]) + "\n\n"
+    </joint>''' for g, ax in (("gate_in", "-1 0 0"), ("gate_out", "1 0 0"))] + [
+    "    <!-- ============ PRECISION-LANDING CAMERA ============",
+    "         Looks straight down from under the tray floor, at the same (x, y) offset as the",
+    f"         pad's ArUco marker ({LANDING_CAM_XYZ[0]}, {LANDING_CAM_XYZ[1]}), so it is directly above it when landed centred.",
+    "         ~8 cm above the marker after touchdown: wide FOV and a 2 cm near clip.",
+    "         Visual only (no collision), so it can't catch on the feed rail or the batteries. -->",
+    with_raw(link("landing_cam_link", LANDING_CAM_XYZ, box_inertia(0.015, 0.026, 0.026, 0.012), lcam), """
+      <sensor name="landing_cam" type="camera">
+        <pose>0 0 -0.008 0 1.5708 0</pose>
+        <topic>landing_cam/image</topic>
+        <gz_frame_id>landing_cam_link</gz_frame_id>
+        <always_on>1</always_on>
+        <update_rate>15</update_rate>
+        <visualize>1</visualize>
+        <camera>
+          <horizontal_fov>1.6</horizontal_fov>
+          <image><width>640</width><height>480</height><format>R8G8B8</format></image>
+          <clip><near>0.02</near><far>50</far></clip>
+        </camera>
+      </sensor>"""),
+    '    <joint name="landing_cam_joint" type="fixed">\n      <parent>payload_tray</parent>\n      <child>landing_cam_link</child>\n    </joint>',
+]) + "\n\n"
 assert "    <!-- plugins -->" in drone
 drone = drone.replace("    <!-- plugins -->", tray_block + "    <!-- plugins -->", 1)
 

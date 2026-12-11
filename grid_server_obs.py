@@ -44,6 +44,7 @@ from gz.msgs10.pointcloud_packed_pb2 import PointCloudPacked
 
 import grid_server as gs
 import forest_mission as fm   # lidar sectoring + local planner, no side effects on import
+from swarm_common.lidar import N_SECTORS, SECTOR_DEG   # moved out of forest_mission in 9c86aa7
 
 BASE_PRX_TCP_PORT = 5762      # SITL SERIAL1 of instance 0; +PORT_STEP per instance
 BRIDGE_SOURCE_SYSTEM = 200    # + drone index, so each bridge has its own sysid
@@ -107,7 +108,7 @@ def run_lidar_feed(index):
     configure_oa_params(link)
     print(f"[{name}] Lidar feed connected on tcp:{port}")
 
-    no_obstacles = [65535] * fm.N_SECTORS
+    no_obstacles = [65535] * N_SECTORS
     was_inside = False
     while True:
         try:
@@ -120,7 +121,7 @@ def run_lidar_feed(index):
                 int(time.time() * 1e6),
                 mavutil.mavlink.MAV_DISTANCE_SENSOR_LASER,
                 distances, 0, OA_MIN_RANGE_CM, OA_MAX_RANGE_CM,
-                increment_f=fm.SECTOR_DEG,
+                increment_f=SECTOR_DEG,
                 frame=mavutil.mavlink.MAV_FRAME_BODY_FRD)
             while link.recv_msg() is not None:   # drain telemetry so the socket doesn't back up
                 pass

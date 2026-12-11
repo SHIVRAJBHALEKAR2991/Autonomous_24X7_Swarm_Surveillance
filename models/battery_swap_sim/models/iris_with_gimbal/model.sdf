@@ -340,6 +340,35 @@
       <axis><xyz>1 0 0</xyz><limit><lower>-0.05</lower><upper>1.62</upper><effort>2</effort><velocity>2.5</velocity></limit>
         <dynamics><damping>0.002</damping></dynamics></axis>
     </joint>
+    <!-- ============ PRECISION-LANDING CAMERA ============
+         Looks straight down from under the tray floor, at the same (x, y) offset as the
+         pad's ArUco marker (0.0, -0.02), so it is directly above it when landed centred.
+         ~8 cm above the marker after touchdown: wide FOV and a 2 cm near clip.
+         Visual only (no collision), so it can't catch on the feed rail or the batteries. -->
+    <link name="landing_cam_link">
+      <pose>0 -0.02 -0.107 0 0 0</pose>
+      <inertial><mass>0.015</mass><inertia><ixx>1.025e-06</ixx><ixy>0</ixy><ixz>0</ixz><iyy>1.025e-06</iyy><iyz>0</iyz><izz>1.69e-06</izz></inertia></inertial>
+      <visual name="landing_cam_link_v0"><pose>0 0 0 0 0 0</pose><geometry><box><size>0.026 0.026 0.012</size></box></geometry><material><ambient>0.0225 0.0225 0.027 1</ambient><diffuse>0.05 0.05 0.06 1</diffuse><specular>0.55 0.55 0.55 1</specular><pbr><metal><metalness>0.3</metalness><roughness>0.35</roughness></metal></pbr></material></visual>
+      <visual name="landing_cam_link_v1"><pose>0 0 -0.008 0 0 0</pose><geometry><cylinder><radius>0.007</radius><length>0.004</length></cylinder></geometry><material><ambient>0.0135 0.0135 0.0135 1</ambient><diffuse>0.03 0.03 0.03 1</diffuse><specular>0.4 0.4 0.4 1</specular><pbr><metal><metalness>0.0</metalness><roughness>0.9</roughness></metal></pbr></material></visual>
+      <visual name="landing_cam_link_v2"><pose>0 0.012 0.004 0 0 0</pose><geometry><box><size>0.016 0.002 0.002</size></box></geometry><material><ambient>0 0.3825 0.45 1</ambient><diffuse>0 0.85 1 1</diffuse><specular>0.4 0.4 0.4 1</specular><emissive>0 0.7 0.9 1</emissive><pbr><metal><metalness>0.0</metalness><roughness>0.3</roughness></metal></pbr></material></visual>
+      <sensor name="landing_cam" type="camera">
+        <pose>0 0 -0.008 0 1.5708 0</pose>
+        <topic>landing_cam/image</topic>
+        <gz_frame_id>landing_cam_link</gz_frame_id>
+        <always_on>1</always_on>
+        <update_rate>15</update_rate>
+        <visualize>1</visualize>
+        <camera>
+          <horizontal_fov>1.6</horizontal_fov>
+          <image><width>640</width><height>480</height><format>R8G8B8</format></image>
+          <clip><near>0.02</near><far>50</far></clip>
+        </camera>
+      </sensor>
+    </link>
+    <joint name="landing_cam_joint" type="fixed">
+      <parent>payload_tray</parent>
+      <child>landing_cam_link</child>
+    </joint>
 
     <!-- plugins -->
     <plugin filename="gz-sim-joint-state-publisher-system"
