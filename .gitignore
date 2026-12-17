@@ -9,3 +9,6 @@ assets/
 __pycache__/
 # raw screen recording (120 MB, over GitHub's 100 MB limit) -- the README uses Videos_Readme/swarm_initial_demo.mp4
 Videos_Readme/swarminitial swarm.mp4
+
+# ArduPilot SITL crash dumps
+dump*.sh_arducopter.*.out
