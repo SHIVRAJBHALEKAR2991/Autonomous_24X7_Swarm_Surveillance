@@ -1,4 +1,4 @@
-# Swarm Systems: 24×7 Autonomous Aerial Surveillance
+# Autonomous 24×7 Swarm Surveillance: Proposal
 
 > A drone swarm keeps a fenced area under watch around the clock. Each drone patrols its own sector. When a drone's battery runs low, a fresh drone takes over its sector, and the tired one lands on a docking station that swaps its battery automatically. **The area is never left unwatched.**
 
