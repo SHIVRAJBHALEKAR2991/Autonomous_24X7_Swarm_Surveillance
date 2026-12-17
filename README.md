@@ -208,7 +208,7 @@ swarm/
 
 ```mermaid
 flowchart LR
-    A["✅ Swarm coverage"] --> B["✅ Lidar avoidance"] --> C["✅ Precision landing<br/>+ battery swap"] --> D["🔄 Auto handover<br/>24×7 rotation"] --> E["⏳ Detection<br/>+ alerts"] --> F["⏳ Hardware trials"]
+    A["✅ Swarm coverage"] --> B["✅ Lidar avoidance"] --> C["✅ Precision landing<br/>+ battery swap"] --> D["🔄 Auto swap trips<br/>to nearest station"] --> E["⏳ Detection<br/>+ alerts"] --> F["⏳ Hardware trials"]
 ```
 
 ---

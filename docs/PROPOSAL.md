@@ -1,22 +1,22 @@
 # Autonomous 24×7 Swarm Surveillance: Proposal
 
-> A drone swarm keeps a fenced area under watch around the clock. Each drone patrols its own sector. When a drone's battery runs low, a fresh drone takes over its sector, and the tired one lands on a docking station that swaps its battery automatically. **The area is never left unwatched.**
+> A drone swarm keeps a fenced area under watch around the clock. Each drone patrols its own sector. When its battery runs low, the drone flies to the **nearest swap station**, lands, gets a fresh battery automatically, takes off and **resumes its sector where it left off**. No human is needed at any point.
 
 ---
 
 ## 1. The idea at a glance
 
 ```mermaid
-flowchart LR
+flowchart TD
     A["🗺️ Geofenced area"] --> B["▦ Split into sectors"]
     B --> C["🚁 One drone per sector<br/>snake-pattern patrol"]
     C --> D{"🔋 Battery low?"}
     D -- no --> C
-    D -- yes --> E["🔁 Reserve drone<br/>takes over the sector"]
-    E --> F["🎯 Precision landing<br/>on the swap station"]
+    D -- yes --> E["📍 Save resume point<br/>fly to nearest swap station"]
+    E --> F["🎯 Precision landing"]
     F --> G["⚙️ Automatic battery swap<br/>~1 min"]
-    G --> H["✅ Ready in the<br/>reserve pool"]
-    H --> E
+    G --> H["🛫 Take off<br/>back to resume point"]
+    H --> C
 ```
 
 ---
@@ -27,7 +27,7 @@ flowchart LR
 flowchart TB
     subgraph GCS["🖥️ Ground Control Station"]
         UI["Web dashboard<br/>map · cells · drone status"]
-        FM["Fleet manager<br/>sectors · rotation · handover"]
+        FM["Fleet manager<br/>sectors · battery monitor ·<br/>station assignment"]
         AL["Alert & video console"]
     end
 
@@ -84,7 +84,7 @@ flowchart LR
    |  S-->-->-->--^   |  S-->-->-->--^   |  S-->-->-->--^   |  S-->-->-->--^   |
    +------------------+------------------+------------------+------------------+
                  [ 🔋 Swap station 1 ]                 [ 🔋 Swap station 2 ]
-                 [ reserve drones E, F ]
+              drones A, B swap here               drones C, D swap here
 ```
 
 ---
@@ -93,17 +93,16 @@ flowchart LR
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Ready: battery full
-    Ready --> Transit: assigned a sector
-    Transit --> Patrol: arrived on station
-    Patrol --> Handover: battery ≤ threshold
-    Handover --> RTB: relief drone on sector
-    RTB --> Approach: GPS → over pad
+    [*] --> TakeOff: mission start
+    TakeOff --> Transit
+    Transit --> Patrol: at sector / resume point
+    Patrol --> ToStation: battery low, resume point saved
+    ToStation --> Approach: GPS → over nearest free pad
     Approach --> VisionDescent: marker in view
     VisionDescent --> Approach: marker lost
     VisionDescent --> Landed: centred + square
     Landed --> Swap
-    Swap --> Ready: fresh pack, clamps open
+    Swap --> TakeOff: fresh pack, clamps open
 
     Patrol --> Avoid: obstacle on lidar
     Avoid --> Patrol: path clear
@@ -113,55 +112,51 @@ stateDiagram-v2
 
 ---
 
-## 5. Seamless handover: no coverage gap
+## 5. Battery swap trip
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant A as Drone A (patrolling)
+    participant A as Drone A (Sector 1)
     participant FM as Fleet manager
-    participant B as Drone B (reserve)
-    participant S as Swap station
+    participant S as Nearest swap station
 
-    A->>FM: battery 30 %
-    FM->>B: take off → Sector 1
-    B->>FM: on station, patrolling
-    FM->>A: released, return to base
+    A->>FM: battery 30 %, at cell 112
+    FM->>FM: pick nearest free station
+    FM->>S: book the pad
+    FM->>A: go to station
     A->>S: precision landing
-    S->>S: clamp · gates · push · release
+    S->>S: gates · clamps · push · release
     S->>FM: swap done
-    FM->>A: you are now reserve
-    Note over A,B: Sector 1 always has ≥ 1 drone overhead
+    FM->>A: take off, resume at cell 112
+    A->>FM: back on Sector 1, patrolling
 ```
 
-**One sector, two drones rotating (example timing):**
+**One drone, one sector (example timing):**
 
 ```mermaid
 gantt
-    title Sector 1: continuous coverage with 2 rotating drones
+    title Sector 1: patrol and swap trips
     dateFormat HH:mm
     axisFormat %H:%M
 
     section Drone A
-    Patrol              :active, a1, 00:00, 00:16
-    Return              :a2, 00:16, 00:18
-    Land + swap         :crit, a3, 00:18, 00:21
-    Standby             :a4, 00:21, 00:28
-    Transit out         :a5, 00:28, 00:30
-    Patrol              :active, a6, 00:30, 00:46
-
-    section Drone B
-    Transit out         :b1, 00:13, 00:15
-    Patrol              :active, b2, 00:15, 00:31
-    Return              :b3, 00:31, 00:33
-    Land + swap         :crit, b4, 00:33, 00:36
-    Standby             :b5, 00:36, 00:43
-    Transit out         :b6, 00:43, 00:45
-    Patrol              :active, b7, 00:45, 01:01
-
-    section Sector 1
-    Watched             :done, s1, 00:00, 01:01
+    Patrol                  :active, a1, 00:00, 00:16
+    To station              :a2, 00:16, 00:18
+    Land + swap + take-off  :crit, a3, 00:18, 00:21
+    Back to resume point    :a4, 00:21, 00:23
+    Patrol                  :active, a5, 00:23, 00:39
+    To station              :a6, 00:39, 00:41
+    Land + swap + take-off  :crit, a7, 00:41, 00:44
+    Back to resume point    :a8, 00:44, 00:46
+    Patrol                  :active, a9, 00:46, 01:02
 ```
+
+| Keep the trip short | How |
+|---|---|
+| Stations close to every sector | place stations along the sector boundaries |
+| No waiting at the pad | fleet manager staggers the swap trips |
+| Fast turnaround | swap ≈ 1 min instead of a 60 min charge |
 
 ---
 
@@ -256,8 +251,7 @@ flowchart TD
     E{"Event"} --> L["Link lost"] --> L1["RTL to the<br/>nearest station"]
     E --> B["Battery critical"] --> B1["Land at nearest<br/>free pad / safe spot"]
     E --> M["Marker not found"] --> M1["Climb · retry ×3"] --> M2["GPS landing<br/>+ clamp centring"]
-    E --> S["Station busy / fault"] --> S1["Divert to the<br/>other station"]
-    E --> R["No reserve ready"] --> R1["Neighbouring drones<br/>widen their strips"]
+    E --> S["Station busy / fault"] --> S1["Divert to the<br/>next nearest station"]
     E --> W["Weather limit"] --> W1["Recall the fleet<br/>· hold at stations"]
 ```
 
@@ -266,26 +260,29 @@ flowchart TD
 ## 11. Fleet sizing
 
 ```
-  T_cycle   = T_transit_out + T_patrol + T_transit_back + T_land + T_swap + T_takeoff
-  drones    = ceil( sectors × T_cycle / T_patrol ) + spares
-  packs     = drones_in_air + ceil( swaps_per_hour × T_charge ) + buffer
-  stations  ≥ swaps_per_hour × T_station_busy / 60
+  T_trip    = T_to_station + T_land + T_swap + T_takeoff + T_back
+  T_cycle   = T_patrol + T_trip
+  drones    = sectors                                  (one drone per sector)
+  coverage  = T_patrol / T_cycle                       (share of time a sector is patrolled)
+  swaps/h   = drones × 60 / T_cycle
+  stations  ≥ swaps/h × T_station_busy / 60            (+1 for redundancy)
+  packs     = drones + ceil( swaps/h × T_charge / 60 ) + buffer
 ```
 
-**Example** (20 min usable flight, 16 min of it on patrol, 4 sectors):
+**Example** (4 sectors, 20 min usable flight, station 2 min away):
 
 | | ⚡ Charge on the pad | 🔋 Swap the battery |
 |---|---|---|
-| Ground time per cycle | ~60 min | **~3 min** |
-| Cycle time | ~80 min | **~23 min** |
-| Drones for 4 sectors | **20** | **6 + 1 spare** |
-| Stations needed | 16 pads | **2** |
+| Time on the ground per cycle | ~60 min | **~3 min** |
+| Time away from the sector | ~65 min | **~7 min** |
+| Sector coverage | ~20 % | **~70 %** |
+| Drones / stations | 4 / 4 | **4 / 2** |
 
 ```mermaid
 pie showData
     title Where one 23-min drone cycle goes (example)
     "Patrol" : 16
-    "Transit" : 4
+    "To / from station" : 4
     "Land + swap + take-off" : 3
 ```
 
@@ -303,9 +300,9 @@ flowchart LR
         a5["Precision landing<br/>+ swap + re-launch"]
     end
     subgraph P2["🔄 Phase 2: Integration"]
-        b1["Battery-triggered<br/>auto handover"]
+        b1["Battery-triggered<br/>return to nearest station"]
         b2["Stations inside<br/>the patrol world"]
-        b3["Reserve pool<br/>scheduler"]
+        b3["Resume from<br/>saved cell"]
     end
     subgraph P3["⏳ Phase 3: Surveillance"]
         c1["On-board detection"]
@@ -327,7 +324,7 @@ flowchart LR
 | Per-drone lidar avoidance | ✅ sim | `grid_server_obs.py`, `forest_mission.py`, `swarm_common/lidar.py` |
 | Swap station (clamps, gates, slide, conveyors) | ✅ sim | `models/battery_swap_sim/` |
 | Precision landing → swap → take-off | ✅ sim | `models/battery_swap_sim/scripts/precision_landing_demo.py` |
-| Battery-triggered handover | 🔄 manual toggle today | `grid_server.py` → `/toggle_battery` |
+| Battery-triggered trip to nearest station | 🔄 manual toggle today | `grid_server.py` → `/toggle_battery` |
 | Detection, alerts, thermal | ⏳ planned | — |
 
 ---
