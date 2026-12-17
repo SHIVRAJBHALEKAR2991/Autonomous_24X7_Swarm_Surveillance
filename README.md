@@ -9,6 +9,12 @@
 ![Python](https://img.shields.io/badge/Python-3.10+-3776ab)
 ![MAVLink](https://img.shields.io/badge/MAVLink-2.0-555)
 
+<br/>
+
+<a href="docs/PROPOSAL.md"><img src="https://img.shields.io/badge/📄_READ_THE_FULL_PROPOSAL-24×7_Autonomous_Swarm_Surveillance-d73a49?style=for-the-badge" alt="Read the full proposal" height="40"/></a>
+
+### 👉 [Read the full proposal](docs/PROPOSAL.md) 👈
+
 </div>
 
 ---
@@ -204,8 +210,6 @@ swarm/
 flowchart LR
     A["✅ Swarm coverage"] --> B["✅ Lidar avoidance"] --> C["✅ Precision landing<br/>+ battery swap"] --> D["🔄 Auto handover<br/>24×7 rotation"] --> E["⏳ Detection<br/>+ alerts"] --> F["⏳ Hardware trials"]
 ```
-
-Full concept: [**24×7 surveillance proposal**](docs/PROPOSAL.md)
 
 ---
 
