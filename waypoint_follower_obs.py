@@ -1,34 +1,7 @@
-"""Fly a QGC WPL waypoint file while reactively avoiding lidar-detected
-obstacles -- entirely on the companion-computer side, not via ArduPilot's
-own OA/BendyRuler.
-
-Why not just use ArduCopter's OA (like grid_server_obs.py tried)? Checked
-ArduCopter/mode_guided.cpp directly: ModeGuided::set_destination() only
-routes through wp_nav (and therefore AP_OAPathPlanner/BendyRuler) when
-GUID_OPTIONS enables "use wpnav for position control"; otherwise a plain
-SET_POSITION_TARGET_GLOBAL_INT (position bits only, which is what this
-kind of companion-computer control loop sends) drives pos_control
-directly, bypassing OA entirely. Rather than depend on that GUID_OPTIONS
-path, this script picks each intermediate target itself.
-
-Local planner: "steer to nearest clear sector". Each cycle it computes the
-body-relative bearing toward the current waypoint, checks a window of
-lidar sectors around that bearing for anything closer than
---safety-distance, and if blocked, searches outward (both directions) for
-the nearest sector-window that IS clear, then sends a GUIDED position
-target a short STEP_DISTANCE_M along that heading. Repeating this every
-cycle makes the vehicle curve around obstacles and re-converge on the
-waypoint once past them.
-
-Run with the venv that can see gz.transport13 / gz.msgs10 (system
-dist-packages), e.g.:
-    python waypoint_follower_obs.py mission.waypoints
-Waypoint file: same QGC WPL 110 format as ArduPilot/MAVProxy's `wp save`
-or `fence save` (index, current, frame, command, p1-4, lat, lon, alt, autocontinue).
-"""
+"""Fly a waypoint file while dodging obstacles with the lidar. Usage: python waypoint_follower_obs.py mission.waypoints"""
 
 import os
-os.environ.setdefault('MAVLINK20', '1')   # needed for obstacle_distance_send (PRX1 keepalive)
+os.environ.setdefault('MAVLINK20', '1')   # needed for the PRX1 keepalive
 
 import argparse
 import random
@@ -53,17 +26,17 @@ PRX_KEEPALIVE_CONNECTION = 'tcp:127.0.0.1:5762'
 ARRIVAL_RADIUS_M = 1.5
 STEP_DISTANCE_M = 4.0   # how far ahead each control update aims
 
-# ── test-obstacle spawning ──────────────────────────────────────────────
+# --- test obstacles ---
 WORLD_NAME = 'iris_runway'
 ORIGIN_LAT = -35.363262
 ORIGIN_LON = 149.165237
 OBSTACLE_RADIUS_MIN_M = 0.3
 OBSTACLE_RADIUS_MAX_M = 0.8
-OBSTACLE_HEIGHT_MARGIN_M = (2.0, 4.0)   # added on top of cruise alt so it's guaranteed to span it
-OBSTACLE_ZIGZAG_OFFSET_M = 0.25   # perpendicular offset, alternating side, so obstacles force a zigzag
+OBSTACLE_HEIGHT_MARGIN_M = (2.0, 4.0)   # extra height so obstacles always reach cruise altitude
+OBSTACLE_ZIGZAG_OFFSET_M = 0.25   # obstacles alternate sides so the drone has to zigzag
 
 
-# ── waypoint file (QGC WPL 110, same format as ArduPilot `wp save`) ────────
+# --- waypoint file (QGC WPL 110) ---
 def load_waypoints(path):
     waypoints = []
     with open(path) as f:
@@ -72,20 +45,18 @@ def load_waypoints(path):
                 continue
             p = line.split()
             if int(p[0]) == 0:
-                continue   # item 0 is always the home position, not a nav waypoint
+                continue   # item 0 is home, not a waypoint
             waypoints.append((float(p[8]), float(p[9]), float(p[10])))
     return waypoints
 
 
 def spawn_obstacles_between(wp_a, wp_b, n, cruise_alt_m):
-    """Spawn n static cylinders in a zigzag pattern along the straight-line
-    path from wp_a to wp_b (alternating sides of the leg), tall enough to
-    guarantee they span cruise_alt_m."""
+    """Spawn n cylinders along the leg, alternating sides, tall enough to block cruise altitude."""
     lat_a, lon_a = wp_a[0], wp_a[1]
     lat_b, lon_b = wp_b[0], wp_b[1]
     leg_bearing = bearing_deg(lat_a, lon_a, lat_b, lon_b)
     for i in range(n):
-        t = (i + 1) / (n + 1)   # evenly spaced along the segment, e.g. 1/4, 2/4, 3/4 for n=3
+        t = (i + 1) / (n + 1)   # evenly spaced along the leg
         lat = lat_a + t * (lat_b - lat_a)
         lon = lon_a + t * (lon_b - lon_a)
         side = 1 if i % 2 == 0 else -1   # alternate left/right of the direct line
@@ -100,9 +71,7 @@ def spawn_obstacles_between(wp_a, wp_b, n, cruise_alt_m):
 
 
 def run_lidar_top_view(sectors: LidarSectors):
-    """Live top-down (body-frame) scatter of the raw lidar point cloud:
-    nose points up, right is right. Runs on the main thread (required by
-    matplotlib's GUI backends) while flight logic runs in a background thread."""
+    """Live top-down plot of the lidar points, nose up (main thread, for matplotlib)."""
     import numpy as np
     import matplotlib.pyplot as plt
     from matplotlib.animation import FuncAnimation
@@ -116,8 +85,7 @@ def run_lidar_top_view(sectors: LidarSectors):
 
     def update(_frame):
         points = sectors.get_points()
-        # Gazebo's link frame is FLU (x = forward, y = left); plot forward as
-        # up and right as +x, so flip y's sign.
+        # Gazebo uses y = left; flip it so right is right on the plot
         scatter.set_offsets(np.column_stack((-points[:, 1], points[:, 0])) if points.shape[0] else np.empty((0, 2)))
         return (scatter,)
 

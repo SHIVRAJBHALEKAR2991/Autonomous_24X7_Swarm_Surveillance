@@ -1,33 +1,4 @@
-"""grid_server.py + lidar-based obstacle avoidance for every drone.
-
-Run exactly like grid_server.py: `python grid_server_obs.py 3 --port 50001`
-
-For each drone n (SITL instance n-1) this adds, on top of grid_server:
-
-  1. A lidar feed into ArduPilot: the drone's gpu_lidar point cloud from
-     Gazebo (/drone_lidar/scan/points for drone 1, /droneN_lidar/scan/points
-     for N>=2, see setup_sim.sh) is flattened into the 72-sector
-     OBSTACLE_DISTANCE message and streamed at 5 Hz over the drone's own
-     SERIAL1 TCP port (5762 + (n-1)*10). This keeps PRX1 healthy, so arming
-     no longer fails on "PRX1: No Data". Real ranges are only sent while the
-     drone is inside the loaded geofence; outside it (or before a fence is
-     loaded) it reports "no obstacles", so avoidance is scoped to the
-     mission area.
-
-  2. Companion-side steering: GUIDED position targets
-     (SET_POSITION_TARGET_GLOBAL_INT, which is all grid_server sends) drive
-     ArduCopter's pos_control directly and bypass its own OA/BendyRuler (see
-     waypoint_follower_obs.py). So grid_server.send_pos is wrapped: inside
-     the geofence and at cruise altitude, if the lidar shows the way to the
-     target blocked, the drone is sent a short step toward the nearest clear
-     heading instead -- the same planner forest_mission.py uses. With a clear
-     path the original target goes out unchanged.
-
-Needs gz.transport13 / gz.msgs10 (system dist-packages, e.g. via a venv
-created with --system-site-packages) in addition to grid_server's own
-dependencies. Don't run forest_mission.py at the same time: it uses the
-same SERIAL1 ports.
-"""
+"""grid_server.py plus lidar obstacle avoidance for every drone. Usage: python grid_server_obs.py 3 --port 50001"""
 
 import os
 os.environ.setdefault('MAVLINK20', '1')   # needed for obstacle_distance_send
@@ -43,16 +14,15 @@ import gz.transport13 as transport
 from gz.msgs10.pointcloud_packed_pb2 import PointCloudPacked
 
 import grid_server as gs
-import forest_mission as fm   # lidar sectoring + local planner, no side effects on import
-from swarm_common.lidar import N_SECTORS, SECTOR_DEG   # moved out of forest_mission in 9c86aa7
+import forest_mission as fm   # lidar sectors + local planner
+from swarm_common.lidar import N_SECTORS, SECTOR_DEG
 
-BASE_PRX_TCP_PORT = 5762      # SITL SERIAL1 of instance 0; +PORT_STEP per instance
-BRIDGE_SOURCE_SYSTEM = 200    # + drone index, so each bridge has its own sysid
+BASE_PRX_TCP_PORT = 5762      # SERIAL1 port of drone 1; +10 per drone
+BRIDGE_SOURCE_SYSTEM = 200    # each drone's link gets its own system id
 FEED_PERIOD_S = 0.2           # PRX1 goes stale after ~500 ms without data
 OA_MIN_RANGE_CM = 10          # matches the lidar's <range><min> of 0.1 m
 OA_MAX_RANGE_CM = 2500        # matches the lidar's <range><max> of 25 m
-MIN_AVOID_ALT_FRACTION = 0.8  # below this share of cruise alt (takeoff/landing) the planner stays out
-                              # of the way -- near the ground the lidar sees clutter everywhere
+MIN_AVOID_ALT_FRACTION = 0.8  # planner stays off below this share of cruise altitude (ground clutter)
 
 sectors = {name: fm.LidarSectors() for name in gs.DRONE_NAMES}
 
@@ -65,7 +35,7 @@ def drone_in_geofence(name):
     return gs.pip(pos[0], pos[1], poly)
 
 
-# ── 1. lidar -> ArduPilot proximity feed ─────────────────────────────────
+# --- lidar -> ArduPilot proximity feed ---
 def to_obstacle_distance_cm(sectors_m):
     cm = sectors_m * 100.0
     valid = (cm >= OA_MIN_RANGE_CM) & (cm <= OA_MAX_RANGE_CM)
@@ -88,14 +58,13 @@ def run_lidar_feed(index):
     topic = f'/{fm.lidar_topic_for_drone(n)}/points'
     port = BASE_PRX_TCP_PORT + index * gs.PORT_STEP
 
-    node = transport.Node()   # must stay referenced or the subscription is GC'd
+    node = transport.Node()   # keep a reference or the subscription gets dropped
     if not node.subscribe(PointCloudPacked, topic, sectors[name].on_cloud):
         print(f"[{name}] Failed to subscribe to {topic} -- no lidar for this drone")
         return
     print(f"[{name}] Subscribed to {topic}")
 
-    # Own link per drone: sharing gs.mav's connection with mav_thread()
-    # made obstacle_distance_send fail silently in an earlier version.
+    # one link per drone; sharing the main one failed silently
     while True:
         try:
             link = mavutil.mavlink_connection(f'tcp:127.0.0.1:{port}',
@@ -130,7 +99,7 @@ def run_lidar_feed(index):
         time.sleep(FEED_PERIOD_S)
 
 
-# ── 2. steer grid_server's position targets around obstacles ────────────
+# --- steer position targets around obstacles ---
 _original_send_pos = gs.send_pos
 _last_state = {}
 
@@ -185,8 +154,7 @@ def send_pos_with_avoidance(drone, lat, lon, alt):
     _original_send_pos(drone, lat, lon, alt)
 
 
-# grid_server's mission / RTL / battery-swap loops look send_pos up as a
-# module global on every call, so rebinding it here reroutes all of them.
+# grid_server looks up send_pos on every call, so swapping it here reroutes everything
 gs.send_pos = send_pos_with_avoidance
 
 

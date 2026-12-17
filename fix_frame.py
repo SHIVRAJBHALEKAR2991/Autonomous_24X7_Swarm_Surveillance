@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 # Usage: ./fix_frame.py <num_drones>
-# Connects to each SITL instance and force-sets FRAME_CLASS/FRAME_TYPE,
-# then reboots it so the change takes effect. Run this after start_mavlink.sh
-# once all drones have come up, if you see "Check frame class and type".
+# Sets the quad-X frame on every drone and reboots it; use if you see "Check frame class and type".
 
 import sys, time
 from pymavlink import mavutil

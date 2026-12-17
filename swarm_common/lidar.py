@@ -28,8 +28,7 @@ def parse_pointcloud(msg: PointCloudPacked) -> np.ndarray:
 
 
 class LidarSectors:
-    """Per-sector minimum range (m), indexed by body-frame compass bearing
-    (0 = ahead, clockwise-positive), plus the raw point cloud."""
+    """Closest range in each 5° sector (0 = straight ahead, clockwise) plus the raw points."""
 
     def __init__(self):
         self._lock = threading.Lock()
@@ -42,8 +41,7 @@ class LidarSectors:
         if points.shape[0] > 0:
             x, y = points[:, 0], points[:, 1]
             ranges = np.hypot(x, y)
-            # Gazebo's link frame is FLU (y = left); sector indexing here is
-            # clockwise/compass-style (y = right), so flip y's sign.
+            # Gazebo uses y = left but our sectors run clockwise, so flip y
             azimuth = (-np.degrees(np.arctan2(y, x))) % 360.0
             sector_idx = (azimuth / SECTOR_DEG).astype(int) % N_SECTORS
             in_range = ranges <= LIDAR_MAX_RANGE_M
@@ -65,8 +63,7 @@ class LidarSectors:
 
 def choose_heading(sectors_m: np.ndarray, desired_bearing_deg: float,
                     safety_distance_m: float, clearance_halfwidth_deg: float):
-    """Return the body-relative bearing (deg) to actually fly this cycle,
-    or None if boxed in on every side."""
+    """Bearing to fly this cycle (deg, body frame), or None if boxed in."""
     half_w = max(1, round(clearance_halfwidth_deg / SECTOR_DEG))
 
     def clear(center_idx):

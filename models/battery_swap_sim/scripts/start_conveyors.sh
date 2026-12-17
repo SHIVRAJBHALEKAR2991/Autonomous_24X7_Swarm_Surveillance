@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start (or stop with: ./start_conveyors.sh 0) the 5-belt return loop. Speed in m/s.
+# Run the 5 return belts (pass 0 to stop them). Speed in m/s.
 V=${1:-0.8}
 for b in catch transfer return cross; do
   gz topic -t /conveyor/$b/cmd_vel -m gz.msgs.Double -p "data: $V"

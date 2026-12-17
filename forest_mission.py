@@ -1,27 +1,7 @@
-"""Forest obstacle course for the setup_sim.sh fleet.
-
-Spawns a staggered "forest" of cylinders between 2 marked corners, then
-flies the N drones setup_sim.sh already created (iris1..irisN) each
-through its own parallel lane, reactively dodging trees with lidar. Each
-drone then turns around and flies back through the forest to its start
-point before landing. Shows a live top-down lidar point cloud for one
-drone (iris2).
-
-Usage:
-  1. Mark the rectangle's 2 corners (MAVProxy: `wp draw inc`, click 2
-     points, `wp save corners.waypoints`).
-  2. `./setup_sim.sh N`, `gz sim -v4 -r iris_runway_temp.sdf`, and have N
-     SITL instances running (instance i-1 on MAVLink port 14550+(i-1)*10).
-  3. python forest_mission.py corners.waypoints 4 --alt 5
-
-Same local planner and PRX1 keepalive as waypoint_follower_obs.py -- see
-that file for why this bypasses ArduCopter's own OA/BendyRuler.
-
-Run with the venv that can see gz.transport13 / gz.msgs10.
-"""
+"""Fly N drones through a random forest between two corners, dodging trees with lidar. Usage: python forest_mission.py corners.waypoints 4 --alt 5"""
 
 import os
-os.environ.setdefault('MAVLINK20', '1')   # needed for obstacle_distance_send (PRX1 keepalive)
+os.environ.setdefault('MAVLINK20', '1')   # needed for the PRX1 keepalive
 
 import argparse
 import random
@@ -39,8 +19,7 @@ from swarm_common.lidar import LidarSectors, choose_heading, LIDAR_MAX_RANGE_M
 from swarm_common.mavlink import (VehicleState, arm_and_takeoff, send_pos, set_speed,
                                    rtl, yaw_relative, start_prx_keepalive)
 
-# drone i (1-indexed) is SITL instance i-1: MAVLink on 14550+(i-1)*10,
-# same step grid_server.py/setup_sim.sh use for their own ports.
+# drone i talks MAVLink on 14550 + (i-1)*10, same as setup_sim.sh
 BASE_MAVLINK_PORT = 14550
 BASE_PRX_TCP_PORT = 5762
 PORT_STEP = 10
@@ -55,14 +34,14 @@ ORIGIN_LON = 149.165237
 
 TREE_RADIUS_MIN_M = 0.2
 TREE_RADIUS_MAX_M = 0.5
-TREE_HEIGHT_MARGIN_M = (2.0, 4.0)   # added on top of cruise alt so it's guaranteed to span it
+TREE_HEIGHT_MARGIN_M = (2.0, 4.0)   # extra height so trees always reach cruise altitude
 
-EDGE_OFFSET_M = 15.0   # distance of the start/end points outside the rectangle
+EDGE_OFFSET_M = 15.0   # how far outside the rectangle each lane starts and ends
 JITTER_M = 1.0         # max random position jitter per tree
-VIZ_DRONE = 2          # 1-indexed drone whose lidar point cloud the plot shows
+VIZ_DRONE = 2          # drone whose lidar gets plotted (1-indexed)
 
 
-# ── corners file (QGC WPL 110, same format as ArduPilot `wp save`) ────────
+# --- corners file (QGC WPL 110) ---
 def load_corners(path):
     corners = []
     with open(path) as f:
@@ -76,26 +55,24 @@ def load_corners(path):
     return corners
 
 
-# ── forest generation + spawning ───────────────────────────────────────
+# --- forest ---
 def spawn_tree(lat, lon, cruise_alt_m, rng, index):
     x, y = gps_to_gz(lat, lon, ORIGIN_LAT, ORIGIN_LON)
     radius = rng.uniform(TREE_RADIUS_MIN_M, TREE_RADIUS_MAX_M)
     height = cruise_alt_m + rng.uniform(*TREE_HEIGHT_MARGIN_M)
-    # earthy brown/green tones, not rainbow -- meant to read as a forest, not a test rig
+    # earthy browns and greens so it reads as a forest
     rgb = (rng.uniform(0.25, 0.45), rng.uniform(0.15, 0.35), rng.uniform(0.05, 0.15))
     spawn_cylinder(WORLD_NAME, f'forest_tree_{index}_{int(time.time() * 1000)}',
                    x, y, height, radius, rgb)
 
 
 def lidar_topic_for_drone(n):
-    """Matches setup_sim.sh's patch: drone 1 keeps the bare topic name,
-    drone n>=2 gets it prefixed with its own number."""
+    """Drone 1 uses the plain topic name; the others get their number in it."""
     return 'drone_lidar/scan' if n == 1 else f'drone{n}_lidar/scan'
 
 
 def build_forest(corners, args):
-    """Returns (tree_latlon, lanes); lanes is one (start, end) per drone,
-    tightly spaced (--lane-spacing) and centered on the rectangle."""
+    """Returns tree positions and one (start, end) lane per drone, centred on the rectangle."""
     (lat1, lon1), (lat2, lon2) = corners
     ref_lat = (lat1 + lat2) / 2.0
     ref_lon = (lon1 + lon2) / 2.0
@@ -103,8 +80,8 @@ def build_forest(corners, args):
     x2, y2 = latlon_to_local(lat2, lon2, ref_lat, ref_lon)
     x_min, x_max = sorted((x1, x2))
     y_min, y_max = sorted((y1, y2))
-    width_x = x_max - x_min    # east-west extent, meters
-    height_y = y_max - y_min   # north-south extent, meters
+    width_x = x_max - x_min    # east-west size, m
+    height_y = y_max - y_min   # north-south size, m
 
     travel_along_y = height_y < width_x
     if travel_along_y:
@@ -123,7 +100,7 @@ def build_forest(corners, args):
         for c in range(n_cols):
             perp = perp_min + c * args.col_spacing + stagger
             if perp > perp_max + 1e-6:
-                continue   # staggered row's last column can fall outside the rectangle
+                continue   # the last tree of a staggered row can land outside the rectangle
             perp += rng.uniform(-JITTER_M, JITTER_M)
             travel_j = travel + rng.uniform(-JITTER_M, JITTER_M)
             x, y = (perp, travel_j) if travel_along_y else (travel_j, perp)
@@ -146,11 +123,9 @@ def build_forest(corners, args):
     return tree_latlon, lanes
 
 
-# ── live top-down lidar point cloud view ────────────────────────────────
+# --- live lidar plot ---
 def run_lidar_top_view(sectors: LidarSectors, drone_n: int):
-    """Top-down scatter of one drone's raw lidar point cloud, nose up.
-    Runs on the main thread (required by matplotlib); flight runs in
-    background threads for every drone."""
+    """Top-down plot of one drone's lidar points, nose up (main thread, for matplotlib)."""
     import numpy as np
     import matplotlib.pyplot as plt
     from matplotlib.animation import FuncAnimation
@@ -165,8 +140,7 @@ def run_lidar_top_view(sectors: LidarSectors, drone_n: int):
 
     def update(_frame):
         points = sectors.get_points()
-        # Gazebo's link frame is FLU (x = forward, y = left); plot forward
-        # as up and right as +x, so flip y's sign.
+        # Gazebo uses y = left; flip it so right is right on the plot
         scatter.set_offsets(np.column_stack((-points[:, 1], points[:, 0])) if points.shape[0] else np.empty((0, 2)))
         return (scatter,)
 
@@ -175,7 +149,7 @@ def run_lidar_top_view(sectors: LidarSectors, drone_n: int):
     plt.show()
 
 
-# ── flight ──────────────────────────────────────────────────────────────
+# --- flight ---
 def fly_mission(index, waypoints, args, sectors):
     n = index + 1
     mav_port = BASE_MAVLINK_PORT + index * PORT_STEP
@@ -242,7 +216,7 @@ def fly_mission(index, waypoints, args, sectors):
     print(f"[drone{n}] End point reached -- turning around and flying back through the forest "
           f"to {start_lat:.7f}, {start_lon:.7f}")
     yaw_relative(conn, 180)
-    time.sleep(3)   # let the 180 turn finish before the planner starts steering again
+    time.sleep(3)   # let the U-turn finish before steering again
     goto(start_lat, start_lon)
 
     print(f"[drone{n}] Back at start point -- landing")

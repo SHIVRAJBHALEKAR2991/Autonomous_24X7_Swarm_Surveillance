@@ -1,42 +1,8 @@
 #!/usr/bin/env python3
-"""Precision-landing demo on the battery-swap pad: GPS prior + ArUco vision + heading lock.
-
-  1. while still sitting on the pad, record the landing reference:
-       - the pad's GPS / local position     (the marker's "GPS location"; or give --marker-lat/--marker-lon)
-       - the heading the drone has when it sits square on the pad (psi0)
-       - where the marker appears in the landing camera (pixel offset + rotation)
-  2. take off (GUIDED) and fly forward, so the marker is out of sight
-  3. fly back to the marker's GPS position at a low approach altitude  -- coarse, GPS-level
-  4. precision descent, run from this script in GUIDED:
-       - every camera frame turns the marker's pixel offset into metres (marker size gives the
-         range, the drone's attitude at that instant removes the tilt) and into a corrected
-         landing point in NED; GPS prior and vision are blended, vision outliers far from the
-         GPS prior are rejected
-       - heading is held at psi0 the whole flight; close to the pad the marker's rotation in the
-         image fine-tunes it, so the drone comes down square to the clamps
-       - it only steps down while centred and square; marker lost -> hold, then climb back
-  5. the last ~12 cm: LAND (keeps the heading), then reports centring and heading error
-  6. battery swap: start the conveyors (start_conveyors.sh), then run swap_battery.sh
-     (gates open, clamps, push the fresh pack in, release); skip with --no-swap
-  7. take off again with the fresh battery and hover at --alt (GUIDED, same heading)
-     -- only if the swap script finished cleanly, so it never pulls against closed clamps
-
-Why not just LAND + ArduPilot PLND (the previous version): GUIDED goto without a yaw turns the
-nose towards the direction of travel, and LAND keeps whatever heading it arrives with -> the drone
-landed rotated. ArduPilot's own PLND can still be fed during the final LAND with --ap-plnd.
-
-Setup (three terminals, same GZ_PARTITION everywhere if you use one):
-  gz sim -v4 -r worlds/battery_swap.sdf                  (with GZ_SIM_RESOURCE_PATH set, see README)
-  sim_vehicle.py -v ArduCopter -f gazebo-iris --model JSON --console --map
-  ~/venv-ardupilot/bin/python scripts/precision_landing_demo.py
-
-Camera conventions (measured in the sim): /landing_cam/image looks straight down,
-image up = drone forward, image right = drone right; yawing the drone CCW (seen from above)
-rotates the marker clockwise in the image.
-"""
+"""Precision landing on the swap pad (GPS + ArUco + heading lock), then battery swap and take-off. Usage: python scripts/precision_landing_demo.py"""
 
 import os
-os.environ.setdefault('MAVLINK20', '1')   # LANDING_TARGET extension fields
+os.environ.setdefault('MAVLINK20', '1')   # for LANDING_TARGET's extra fields
 
 import argparse
 import bisect
@@ -54,15 +20,14 @@ from pymavlink import mavutil
 import gz.transport13 as transport
 from gz.msgs10.image_pb2 import Image
 
-# must match the model (tools/build.py): marker on the pad, camera under the tray
+# must match the model in tools/build.py
 MARKER_ID = 10
-MARKER_SIZE_M = 0.10                  # black square edge
+MARKER_SIZE_M = 0.10                  # black square edge, m
 CAM_HFOV_RAD = 1.6
-# camera position relative to the drone's centre, ArduPilot body frame FRD (x fwd, y right, z down).
-# Model (FLU): (0, -0.02, -0.107)  ->  FRD: (0, +0.02, +0.107)
+# camera offset from the drone centre in FRD (model has it at 0, -0.02, -0.107 in FLU)
 CAM_POS_FRD = (0.0, 0.02, 0.107)
 
-# SET_POSITION_TARGET_LOCAL_NED: use position + yaw, ignore velocity, accel, yaw rate
+# position + yaw only
 POS_YAW_MASK = (0b111 << 3) | (0b111 << 6) | (1 << 11)
 EARTH_M_PER_DEG = 111319.5
 
@@ -72,14 +37,12 @@ def wrap(a):
     return (a + math.pi) % (2 * math.pi) - math.pi
 
 
-# ── ArUco detection on the gz camera stream ─────────────────────────────
+# --- marker detection ---
 Detection = collections.namedtuple('Detection', 't u v angle side ax ay distance')
 
 
 class MarkerTracker:
-    """Keeps the latest detection of one marker: pixel centre, in-image rotation (rad, +
-    = clockwise on screen), side length (px), angular offsets from the image centre (rad) and
-    the range along the optical axis (m, from the marker's known size)."""
+    """Latest sighting of one marker: centre, rotation, size, offset angles and range."""
 
     def __init__(self, topic, marker_id, marker_size_m, hfov_rad):
         self.marker_id = marker_id
@@ -97,12 +60,12 @@ class MarkerTracker:
             raise RuntimeError(f"cannot subscribe to {topic}")
 
     def _on_image(self, msg: Image):
-        # gz-transport swallows exceptions raised in callbacks, so catch and report
+        # gz swallows callback errors, so print them ourselves
         try:
             t = time.time()
             self.frames += 1
             w, h = msg.width, msg.height
-            self.f = (w / 2) / math.tan(self.hfov / 2)             # square pixels: fx == fy
+            self.f = (w / 2) / math.tan(self.hfov / 2)             # square pixels
             self.cx, self.cy = w / 2, h / 2
             rgb = np.frombuffer(msg.data, dtype=np.uint8).reshape(h, w, 3)
             corners, ids, _ = self._detector.detectMarkers(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY))
@@ -113,12 +76,12 @@ class MarkerTracker:
                     continue
                 pts = c[0]
                 u, v = (float(x) for x in pts.mean(axis=0))
-                # corner 0 -> 1 is the marker's top edge; its direction gives the rotation
+                # the top edge (corner 0 -> 1) gives the rotation
                 angle = math.atan2(pts[1][1] - pts[0][1], pts[1][0] - pts[0][0])
                 side = float(np.mean([np.linalg.norm(pts[k] - pts[(k + 1) % 4]) for k in range(4)]))
                 det = Detection(t, u, v, angle, side,
-                                math.atan((u - self.cx) / self.f),     # + = marker right of centre
-                                math.atan((v - self.cy) / self.f),     # + = marker below centre (= behind)
+                                math.atan((u - self.cx) / self.f),     # + = right of centre
+                                math.atan((v - self.cy) / self.f),     # + = below centre, i.e. behind
                                 self.marker_size_m * self.f / side)
                 with self._lock:
                     self._last = det
@@ -133,7 +96,7 @@ class MarkerTracker:
         return None
 
 
-# ── MAVLink: one connection, one reader thread, sends serialised with a lock ──
+# --- MAVLink: one link, one reader thread, locked sends ---
 Pose = collections.namedtuple('Pose', 't n e d roll pitch yaw')
 
 
@@ -145,20 +108,20 @@ class Vehicle:
         self._reader = None
         self.connect()
 
-    # -- connection / reader --
+    # connection
     def connect(self):
         if self._reader:
             self._stop.set()
             self._reader.join()
         if self.m is not None:
-            self.m.close()          # free the UDP port before listening on it again (after a reboot)
+            self.m.close()          # free the port before reconnecting
         self.m = mavutil.mavlink_connection(self.url, source_system=250)
         print(f"waiting for heartbeat on {self.url} ...")
         self.m.wait_heartbeat()
         print(f"connected to system {self.m.target_system}")
         self.msgs = {}
         self.params = {}
-        self.history = collections.deque(maxlen=200)          # Pose, ~10 s at 20 Hz
+        self.history = collections.deque(maxlen=200)          # about 10 s at 20 Hz
         self._att = None
         self._stop = threading.Event()
         self._reader = threading.Thread(target=self._read, daemon=True)
@@ -195,7 +158,7 @@ class Vehicle:
         return None
 
     def pose_at(self, t):
-        """The logged pose closest to wall-clock time t (to pair camera frames with attitude)."""
+        """Logged pose closest to time t, to pair camera frames with attitude."""
         hist = list(self.history)
         if not hist:
             return None
@@ -212,7 +175,7 @@ class Vehicle:
             time.sleep(poll)
         raise SystemExit(f"timed out waiting for: {what}")
 
-    # -- commands --
+    # commands
     def command(self, cmd, *params):
         p = list(params) + [0] * (7 - len(params))
         with self.lock:
@@ -268,25 +231,24 @@ class Vehicle:
                 n, e, d, 0, 0, 0, 0, 0, 0, yaw, 0)
 
     def landing_target(self, det, f):
-        size = 2 * math.atan(det.side / 2 / f)                 # angular size of the marker
+        size = 2 * math.atan(det.side / 2 / f)                 # marker's angular size
         with self.lock:
             self.m.mav.landing_target_send(
                 int(time.time() * 1e6), 0, mavutil.mavlink.MAV_FRAME_BODY_FRD,
                 det.ax, det.ay, det.distance, size, size)
 
 
-# ── setup ────────────────────────────────────────────────────────────────
+# --- setup ---
 def configure(vehicle, keep_prx, ap_plnd):
     """Set params; reboot if a boot-time one changed."""
     wanted = []
     if ap_plnd:
-        wanted += [('PLND_ENABLED', 1, True), ('PLND_TYPE', 1, True),        # 1 = MAVLink (companion)
+        wanted += [('PLND_ENABLED', 1, True), ('PLND_TYPE', 1, True),        # 1 = companion over MAVLink
                    ('PLND_CAM_POS_X', CAM_POS_FRD[0], False),
                    ('PLND_CAM_POS_Y', CAM_POS_FRD[1], False),
                    ('PLND_CAM_POS_Z', CAM_POS_FRD[2], False)]
     if not keep_prx:
-        # A PRX1_TYPE left at 2 by the lidar scripts blocks arming here ("PRX1: No Data"):
-        # nothing feeds proximity data in this demo.
+        # a leftover PRX1_TYPE blocks arming with "PRX1: No Data"
         wanted.append(('PRX1_TYPE', 0, True))
     reboot = False
     for name, value, needs_reboot in wanted:
@@ -323,7 +285,7 @@ def arm(vehicle, timeout=90):
 
 
 class Reference:
-    """What 'landed correctly' looks like, recorded while sitting on the pad before take-off."""
+    """What a correct landing looks like, recorded on the pad before take-off."""
 
     def __init__(self, vehicle, tracker, args):
         p = vehicle.wait_for(vehicle.pose, 15, "LOCAL_POSITION_NED + ATTITUDE (is the EKF running?)")
@@ -331,7 +293,7 @@ class Reference:
         self.n, self.e, self.d, self.yaw = p.n, p.e, p.d, p.yaw
         self.lat, self.lon = g.lat / 1e7, g.lon / 1e7
 
-        # the marker's GPS location -> local NED landing point
+        # marker GPS position -> local landing point
         if args.marker_lat is not None and args.marker_lon is not None:
             dn = (args.marker_lat - self.lat) * EARTH_M_PER_DEG
             de = (args.marker_lon - self.lon) * EARTH_M_PER_DEG * math.cos(math.radians(self.lat))
@@ -343,7 +305,7 @@ class Reference:
         if args.marker_heading is not None:
             self.yaw = math.radians(args.marker_heading)
 
-        # how the marker looks from a correctly landed drone
+        # how the marker looks from a good landing
         det = None
         end = time.time() + 5
         while det is None and time.time() < end:
@@ -353,7 +315,7 @@ class Reference:
             f = tracker.f
             self.range = det.distance
             self.angle = det.angle
-            # camera->marker offset when landed, metres (forward, right)
+            # camera-to-marker offset when landed (forward, right), m
             self.fwd = -(det.v - tracker.cy) * det.distance / f
             self.right = (det.u - tracker.cx) * det.distance / f
             self.seen = True
@@ -371,13 +333,10 @@ class Reference:
                 f"rotation {math.degrees(self.angle):+.1f} deg")
 
 
-# ── the precision descent ────────────────────────────────────────────────
+# --- precision descent ---
 def marker_fix(det, pose, ref, tracker):
-    """One camera frame -> (landing point N, E, heading the marker asks for).
-    pose is the drone's pose when the frame was taken."""
-    # angles from the image centre, drone-level frame: undo the tilt
-    #   nose up (pitch > 0) makes the camera look forward, so ground points slide back in the image
-    #   right wing down (roll > 0) makes it look left, so ground points slide right
+    """One camera frame -> landing point (N, E) and the heading the marker asks for."""
+    # undo the tilt: nose up shifts ground points back, right wing down shifts them right
     fwd_ang = math.atan(-(det.v - tracker.cy) / tracker.f) + pose.pitch
     right_ang = math.atan((det.u - tracker.cx) / tracker.f) - pose.roll
     height = det.distance * math.cos(pose.roll) * math.cos(pose.pitch)
@@ -386,7 +345,7 @@ def marker_fix(det, pose, ref, tracker):
     c, s = math.cos(pose.yaw), math.sin(pose.yaw)
     n = pose.n + fwd * c - right * s
     e = pose.e + fwd * s + right * c
-    # marker rotated clockwise on screen  <=>  drone rotated CCW (heading decreased) vs. reference
+    # marker turned clockwise means the drone turned anticlockwise
     heading = wrap(pose.yaw + (det.angle - ref.angle))
     return n, e, heading
 
@@ -424,7 +383,7 @@ def precision_descent(vehicle, tracker, ref, args):
                 tgt_n += a * (vn - tgt_n)
                 tgt_e += a * (ve - tgt_e)
                 vision_fixes += 1
-                # the marker's rotation is only trustworthy once it is a decent size in the image
+                # only trust the marker's rotation once it's big enough in the image
                 if det.side >= 40:
                     yaw_cmd = wrap(yaw_cmd + 0.3 * wrap(vyaw - yaw_cmd))
 
@@ -444,7 +403,7 @@ def precision_descent(vehicle, tracker, ref, args):
                 vehicle.goto(tgt_n, tgt_e, ref.d - h_now, yaw_cmd)
                 return tgt_n, tgt_e, yaw_cmd
         elif lost_for > 4 and h_cmd < args.approach_alt:
-            # lost it: climb back so the marker comes into view again (over the best estimate)
+            # lost it: climb back until the marker shows up again
             h_cmd = min(args.approach_alt, h_cmd + 0.3 * dt)
 
         vehicle.goto(tgt_n, tgt_e, ref.d - h_cmd, yaw_cmd)
@@ -500,11 +459,11 @@ def main():
     print("configuring ...")
     configure(vehicle, args.keep_prx, args.ap_plnd)
 
-    # 1. landing reference, while still on the pad
+    # 1. landing reference
     ref = Reference(vehicle, tracker, args)
     print(f"[1/7] landing reference recorded\n  {ref}")
 
-    # 2. take off + forward, nose locked to the landing heading the whole time
+    # 2. take off and fly forward, heading locked
     print(f"[2/7] take off to {args.alt} m, then {args.forward} m forward")
     arm(vehicle)
     vehicle.command(mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 0, 0, 0, 0, args.alt)
@@ -515,7 +474,7 @@ def main():
     vehicle.wait_for(lambda: (p := vehicle.pose()) and math.hypot(p.n - fn, p.e - fe) < 0.2, 60, "forward point")
     time.sleep(1)
 
-    # 3. back to the marker's GPS position, then down to the approach height
+    # 3. back over the marker's GPS position
     an = ref.land_n - args.gps_error * math.sin(ref.yaw)
     ae = ref.land_e + args.gps_error * math.cos(ref.yaw)
     print("[3/7] fly to the marker's GPS position"
@@ -526,7 +485,7 @@ def main():
     vehicle.wait_for(lambda: (p := vehicle.pose()) and abs(ref.d - p.d - args.approach_alt) < 0.1, 30,
                      "approach height")
 
-    # 4. vision-guided descent
+    # 4. vision descent
     print("[4/7] precision descent (GPS prior + marker, heading locked)")
     tn, te, tyaw = precision_descent(vehicle, tracker, ref, args)
 
@@ -563,8 +522,7 @@ def main():
     if args.no_swap:
         return
 
-    # 6. battery swap: conveyors on, then the swap sequence (both scripts sit next to this one and
-    #    inherit this shell's environment, so GZ_PARTITION etc. match the running sim)
+    # 6. conveyors on, then the battery swap (same env, so GZ_PARTITION matches)
     here = pathlib.Path(__file__).resolve().parent
     print(f"[6/7] battery swap: conveyors on at {args.conveyor_speed} m/s, then swap_battery.sh")
     r = subprocess.run(['bash', str(here / 'start_conveyors.sh'), str(args.conveyor_speed)], timeout=60)
@@ -581,7 +539,7 @@ def main():
                          "(the clamps may still be closed)")
     print(f"      swap done in {time.time() - t0:.0f} s")
 
-    # 7. take off again with the fresh pack, same heading, hover above the pad
+    # 7. take off again on the fresh pack
     print(f"[7/7] take off again to {args.alt} m")
     arm(vehicle)
     vehicle.command(mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 0, 0, 0, 0, args.alt)

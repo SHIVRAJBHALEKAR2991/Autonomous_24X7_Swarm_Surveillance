@@ -1,8 +1,6 @@
 #!/bin/bash
 # Usage: ./start_mavlink.sh <num_drones>
-# Drone 1 → current terminal (--console --map for fencing)
-# Drone 2+ → new gnome-terminal windows (no console/map)
-# Ctrl+C on this terminal kills ALL drone processes
+# Drone 1 runs here with console + map, the rest in new windows; Ctrl+C stops them all.
 
 N=${1:-2}
 
@@ -28,7 +26,7 @@ trap cleanup INT TERM EXIT
 
 echo "=== Starting $N SITL instance(s) ==="
 
-# ── drones 2..N in background gnome-terminal windows ─────────────────────
+# --- drones 2..N in new windows ---
 for i in $(seq 2 $N); do
     IDX=$((i-1))
     BASE=$((14550 + IDX*10))
@@ -51,7 +49,7 @@ for i in $(seq 2 $N); do
     sleep 3
 done
 
-# ── drone 1 in current terminal with console + map ────────────────────────
+# --- drone 1 here, with console + map ---
 echo "[FG] Drone 1  instance=-I0  ports=14550/14551/14552  (console+map)"
 echo "     Press Ctrl+C here to kill ALL drones"
 echo ""
@@ -61,5 +59,5 @@ sim_vehicle.py -v ArduCopter -f gazebo-iris --model JSON -I0 --console --map \
     --out 127.0.0.1:14551 \
     --out udp:127.0.0.1:14552
 
-# drone 1 exited naturally — trigger cleanup
+# drone 1 exited, clean up the rest
 cleanup

@@ -1,6 +1,4 @@
-"""Generates the battery-swap station, payload tray and battery as SDF + GLB.
-All geometry is defined once here (metres, Z-up, Gazebo frames) and emitted to both formats.
-"""
+"""Builds the swap station, payload tray and battery as SDF and GLB from one set of dimensions."""
 import math, os, sys, copy
 import numpy as np
 import trimesh
@@ -8,10 +6,10 @@ from trimesh.transformations import euler_matrix
 from trimesh.visual.material import PBRMaterial
 
 OUT = sys.argv[1]
-IRIS_MODELS = sys.argv[2]          # path to ardupilot_gazebo/models (for assembly preview only)
+IRIS_MODELS = sys.argv[2]          # ardupilot_gazebo/models, only for the assembly preview
 USER_DRONE_SDF = sys.argv[3]
 
-# ---------------------------------------------------------------- materials
+# --- materials ---
 MAT = {
     # name: (rgba, metalness, roughness, emissive rgb or None)
     "deck":     ((0.16, 0.17, 0.19, 1), 0.1, 0.85, None),
@@ -41,7 +39,7 @@ def col(size, xyz, rpy=(0, 0, 0), mu=None):         return P("box", size, xyz, r
 
 f = lambda v: " ".join(f"{x:.5g}" for x in v)
 
-# ---------------------------------------------------------------- SDF emit
+# --- SDF helpers ---
 def sdf_material(m):
     rgba, metal, rough, emis = MAT[m]
     amb = [c * 0.45 for c in rgba[:3]] + [rgba[3]]
@@ -66,7 +64,7 @@ def sdf_parts(parts, prefix, ind="      "):
             out.append(f'{ind}<visual name="{prefix}_v{i}">{pose}{sdf_geom(p)}{sdf_material(p["mat"])}{tr}</visual>')
         if p["collide"]:
             surf = ""
-            if p.get("belt"):   # TrackController belt: grippy along the belt (+x), as in the gz-sim conveyor example
+            if p.get("belt"):   # belt grips along +x, like the gz-sim conveyor example
                 surf = "<surface><friction><ode><mu>0.7</mu><mu2>150</mu2><fdir1>0 1 0</fdir1></ode></friction></surface>"
             elif p["mu"] is not None:
                 surf = (f"<surface><friction><ode><mu>{p['mu']}</mu><mu2>{p['mu']}</mu2></ode>"
@@ -83,50 +81,46 @@ def link(name, pose, inertial, parts, ind="    ", rpy=(0, 0, 0)):
             f'{sdf_parts(parts, name, ind + "  ")}\n{ind}</link>')
 
 def with_raw(link_xml, raw):
-    """Insert raw SDF (a textured visual, a sensor) just before a link's closing tag."""
+    """Drop raw SDF (a textured visual, a sensor) in just before a link's closing tag."""
     head, close, tail = link_xml.rpartition("</link>")
-    indent = head[len(head.rstrip(" ")):]          # the closing tag's indentation
+    indent = head[len(head.rstrip(" ")):]          # indentation of the closing tag
     return head.rstrip(" ").rstrip("\n") + raw + "\n" + indent + close + tail
 
 def jpc(joint, topic, ind="    "):
-    # use_velocity_commands: joint moves at its <limit><velocity>, effort-limited by <limit><effort>
+    # joint moves at its <limit><velocity>, capped by <limit><effort>
     return (f'{ind}<plugin filename="gz-sim-joint-position-controller-system" name="gz::sim::systems::JointPositionController">\n'
             f'{ind}  <joint_name>{joint}</joint_name>\n{ind}  <topic>{topic}</topic>\n'
             f'{ind}  <p_gain>5</p_gain><i_gain>0</i_gain><d_gain>0</d_gain>\n'
             f'{ind}  <use_velocity_commands>true</use_velocity_commands>\n{ind}</plugin>')
 
-# ---------------------------------------------------------------- key dimensions
-DECK = 0.12               # deck top (station frame, z)
-FLOOR = 0.22              # rail floor top == tray floor top when drone is landed
+# --- key dimensions ---
+DECK = 0.12               # deck top, station frame z
+FLOOR = 0.22              # rail floor top, level with the tray floor when landed
 BAT = (0.09, 0.13, 0.035) # battery x, y, z
-MAG_Y0, MAG_Y1 = -0.535, -0.375   # magazine inner y range (outside the prop disks, |y|<=0.32)
-MAG_C = (MAG_Y0 + MAG_Y1) / 2      # -0.455
+MAG_Y0, MAG_Y1 = -0.535, -0.375   # magazine inner y range, clear of the props
+MAG_C = (MAG_Y0 + MAG_Y1) / 2
 PUSH_L, PUSH_H, PUSH_W = 0.49, 0.0335, 0.088
 PUSH_FRONT_RETRACTED = -0.537
-PUSH_STROKE = 0.472       # front face to y=-0.065 -> new battery centred in tray
-# landed drone: legs bottom at base_link z=-0.195 -> base_link at DECK+0.195
+PUSH_STROKE = 0.472       # full stroke puts the new pack in the middle of the tray
+# legs touch the deck when base_link is at DECK + 0.195
 DRONE_Z = DECK + 0.195 + 0.001
-TRAY_FLOOR_LOCAL = -0.096 # tray floor top in drone frame (DRONE_Z-0.096 = 0.220 = FLOOR)
+TRAY_FLOOR_LOCAL = -0.096 # tray floor top in the drone frame, same height as FLOOR
 
-# ---------------------------------------------------------------- station: base link
+# --- station base ---
 base = []
 base += [box((0.9, 2.0, DECK), (0, -0.15, DECK / 2), mat="deck", collide=True, mu=0.9)]
 base += [box((0.92, 2.02, 0.02), (0, -0.15, 0.01), mat="orange")]                       # base skirt
 base += [box((0.56, 0.62, 0.002), (0, 0, DECK + 0.001), mat="pad")]                      # landing pad
-# (the white "H" is gone: the precision-landing ArUco marker below replaces it)
+# the ArUco marker replaces the old white H
 
-# ---------------------------------------------------------------- precision-landing marker
-# ArUco DICT_4X4_50 (same dictionary grid_server.py uses) id 10: ids 0-3 are already taken by
-# grid_server's fence-corner podium markers. It replaces the old white "H". It can't be a big
-# square at the exact pad centre: the feed rail (y < -0.09) and the catch belt (y > 0.05) both run
-# over the centre line above the deck and would hide it. The free band between them is 0.14 m, so
-# the marker is centred in that band, and the drone's landing camera sits at the same (x, y) offset.
+# --- landing marker ---
+# ArUco 4x4 id 10 (ids 0-3 are the fence podiums), placed in the gap between rail and belt
 ARUCO_ID = 10
-ARUCO_BLACK = 0.10                    # black square edge, m (4x4 data + 1-cell border = 6 cells)
-ARUCO_TILE = ARUCO_BLACK * 8 / 6      # + 1-cell white quiet zone on every side
-ARUCO_XY = (0.0, -0.02)               # station frame; y band -0.087..0.047 clears rail and belt
+ARUCO_BLACK = 0.10                    # black square edge, m (6 cells)
+ARUCO_TILE = ARUCO_BLACK * 8 / 6      # plus a white border cell
+ARUCO_XY = (0.0, -0.02)               # station frame, between the rail and the catch belt
 ARUCO_PNG = f"aruco_4x4_50_id{ARUCO_ID}.png"
-LANDING_CAM_XYZ = (ARUCO_XY[0], ARUCO_XY[1], -0.107)   # drone frame: under the tray floor (-0.100)
+LANDING_CAM_XYZ = (ARUCO_XY[0], ARUCO_XY[1], -0.107)   # drone frame, just under the tray floor
 
 def write_aruco_png(path, marker_id, px_per_cell=50):
     import cv2
@@ -148,7 +142,7 @@ for sx in (-1, 1):                                                              
     for sy in (-1, 1):
         base += [box((0.08, 0.012, 0.002), (sx * 0.24, sy * 0.30, DECK + 0.0025), mat="cyan_led"),
                  box((0.012, 0.08, 0.002), (sx * 0.274, sy * 0.266, DECK + 0.0025), mat="cyan_led")]
-# feed rail (push-slide track)
+# feed rail for the push slide
 RB0, RB1 = -1.03, -0.09
 base += [box((0.12, RB1 - RB0, FLOOR - DECK - 0.006), (0, (RB0 + RB1) / 2, (DECK + FLOOR - 0.006) / 2), mat="frame"),
          box((0.12, RB1 - RB0, 0.006), (0, (RB0 + RB1) / 2, FLOOR - 0.003), mat="alu"),
@@ -156,22 +150,22 @@ base += [box((0.12, RB1 - RB0, FLOOR - DECK - 0.006), (0, (RB0 + RB1) / 2, (DECK
 for y0, y1 in ((-0.37, -0.09), (-1.02, -0.541)):
     for sx in (-1, 1):
         base += [box((0.006, y1 - y0, 0.02), (sx * 0.051, (y0 + y1) / 2, FLOOR + 0.01), mat="alu", collide=True, mu=0.2)]
-# magazine (gravity stack, holds 4; refilled from the top by the lift belt)
+# magazine: gravity stack of 4, refilled from the lift
 MT = 0.46
 base += [box((0.006, MAG_Y1 - MAG_Y0 + 0.008, MT - FLOOR), (sx * 0.051, MAG_C, (FLOOR + MT) / 2), mat="acrylic", collide=True, mu=0.2) for sx in (-1, 1)]
-base += [box((0.108, 0.004, 0.50 - (FLOOR + 0.04)), (0, MAG_Y1 + 0.002, (FLOOR + 0.04 + 0.50) / 2), mat="alu", collide=True, mu=0.2)]   # front wall = stop for packs dropped from the lift
+base += [box((0.108, 0.004, 0.50 - (FLOOR + 0.04)), (0, MAG_Y1 + 0.002, (FLOOR + 0.04 + 0.50) / 2), mat="alu", collide=True, mu=0.2)]   # front wall stops packs dropped by the lift
 base += [box((0.108, 0.004, 0.395 - (FLOOR + 0.0365)), (0, MAG_Y0 - 0.002, (FLOOR + 0.0365 + 0.395) / 2), mat="alu", collide=True, mu=0.2)]
 base += [box((0.01, 0.01, 0.50 - FLOOR), (sx * 0.059, MAG_Y1 + 0.004, (FLOOR + 0.50) / 2), mat="orange") for sx in (-1, 1)]
 base += [box((0.01, 0.01, 0.395 - FLOOR), (sx * 0.059, MAG_Y0 - 0.004, (FLOOR + 0.395) / 2), mat="orange") for sx in (-1, 1)]
 base += [box((0.01, MAG_Y1 - MAG_Y0 + 0.018, 0.006), (sx * 0.059, MAG_C, MT + 0.003), mat="orange") for sx in (-1, 1)]
 base += [box((0.06, 0.002, 0.006), (0, MAG_Y1 + 0.0045, 0.47), mat="cyan_led")]
-# push-slide actuator housing
-base += [box((0.14, 0.10, 0.105), (0, -1.08, DECK + 0.0525), mat="frame", collide=True),   # top 0.225, lift belt passes over it
+# push-slide housing
+base += [box((0.14, 0.10, 0.105), (0, -1.08, DECK + 0.0525), mat="frame", collide=True),   # lift belt passes over this
          box((0.142, 0.02, 0.107), (0, -1.04, DECK + 0.0525), mat="orange"),
          box((0.03, 0.002, 0.01), (0, -1.0295, DECK + 0.08), mat="green_led")]
-# clamp tracks (visual)
+# clamp tracks (visual only)
 base += [box((0.20, 0.03, 0.003), (sx * 0.235, sy * 0.2, DECK + 0.0015), mat="alu") for sx in (-1, 1) for sy in (-1, 1)]
-# charging tunnel over the return belt (x 0.73..0.87, top 0.11)
+# charging tunnel over the return belt
 CH_Y0, CH_Y1, CH_X = -1.0, -0.40, 0.80
 for sx in (-1, 1):
     xw = CH_X + sx * 0.09
@@ -181,12 +175,12 @@ for sx in (-1, 1):
 base += [box((0.20, CH_Y1 - CH_Y0, 0.02), (CH_X, (CH_Y0 + CH_Y1) / 2, 0.26), mat="orange"),
          box((0.06, 0.04, 0.04), (CH_X, -0.97, 0.29), mat="frame")]          # stop-pin servo housing
 
-# ---------------------------------------------------------------- conveyor loop (separate static model)
-# belts: name -> (top-surface start xyz, end xyz, width). The belt surface moves from start to end.
+# --- conveyor loop (its own static model) ---
+# belt name -> (start xyz, end xyz, width); the surface moves start -> end
 BELTS = {
     "catch":    ((0.0, 0.05, 0.16),   (0.0, 0.61, 0.16),   0.13),   # under the tray exit, +y
     "transfer": ((-0.08, 0.705, 0.135), (0.72, 0.705, 0.135), 0.17), # +x
-    "return":   ((0.80, 0.80, 0.11),  (0.80, -1.75, 0.11), 0.20),   # -y, through the charger (wide: packs land off-centre)
+    "return":   ((0.80, 0.80, 0.11),  (0.80, -1.75, 0.11), 0.20),   # -y, through the charger (wide, packs land off-centre)
     "cross":    ((0.88, -1.84, 0.085), (0.075, -1.84, 0.085), 0.16), # -x, behind the station
     "lift":     ((0.0, -2.00, 0.0),   (0.0, -0.545, 0.42), 0.12),   # +y incline up to the magazine top
 }
@@ -213,11 +207,11 @@ def belt_parts(L, W):
             box((L, 0.006, BELT_T + 0.012), (0, -W / 2 - 0.004, -0.004), mat="frame")]
 
 BELT_LINKS = {}
-frame = []      # static guards, stop walls and legs (world coords)
+frame = []      # guards, stop walls and legs (world frame)
 for nm, (s, e, W) in BELTS.items():
     L, rpy, T = belt_frame(s, e)
     BELT_LINKS[nm] = (tuple(T[:3, 3]), rpy, belt_parts(L, W), T)
-    # legs every ~0.45 m
+    # a leg every ~0.45 m
     nlegs = max(2, int(L / 0.45) + 1)
     for k in range(nlegs):
         u = (k + 0.5) / nlegs
@@ -229,25 +223,19 @@ for nm, (s, e, W) in BELTS.items():
 def wall(x0, y0, x1, y1, z0, z1, mat="alu"):
     return box((max(abs(x1 - x0), 0.006), max(abs(y1 - y0), 0.006), z1 - z0),
                ((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2), mat=mat, collide=True, mu=0.2)
-# catch belt side guards (stay below the tray bottom at z 0.215)
+# catch belt guards, kept below the tray
 frame += [wall(sx * 0.072, 0.08, sx * 0.072, 0.60, 0.14, 0.20) for sx in (-1, 1)]
-# transfer: stop wall, start wall, near-side guard (open where the catch belt feeds in)
+# transfer: stop wall, start wall, near guard (open where the catch belt feeds in)
 frame += [wall(-0.09, 0.80, 0.73, 0.80, 0.115, 0.20, "orange"), wall(-0.087, 0.62, -0.087, 0.80, 0.115, 0.20),
           wall(0.07, 0.614, 0.72, 0.614, 0.115, 0.165)]
 def slant(x0, y0, x1, y1, z0, z1, mat="alu"):
-    """Thin guard wall along an arbitrary line in the xy plane (for funnels)."""
+    """Thin guard wall along any line in the xy plane (for funnels)."""
     L = math.hypot(x1 - x0, y1 - y0)
     return box((L, 0.006, z1 - z0), ((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2),
                (0, 0, math.atan2(y1 - y0, x1 - x0)), mat=mat, collide=True, mu=0.2)
-# return: stop + back wall at the transfer drop, side guards.
-# Packs fall off the transfer belt (ends x=0.72) with almost no forward speed, so they land
-# against the near side, ~x 0.72..0.82, often yawed a few degrees. With the old 0.14 m belt the
-# near guard started at x=0.724 -- inside that footprint -- and the pack's corner jammed on the
-# guard's end as the belt pulled it -y. Now: 0.20 m belt and guards at x 0.697 / 0.903 where the
-# packs land, then a gentle (~3 deg) funnel down to the charger tunnel's opening (x 0.72..0.88),
-# and guards flush with the tunnel walls after it so nothing steps in on the way to the cross belt.
-RG_N, RG_F = 0.697, 0.903        # wide guards at the landing zone (inner faces 0.700 / 0.900)
-TN_N, TN_F = 0.717, 0.883        # tunnel-width guards (inner faces 0.720 / 0.880 = tunnel walls)
+# return belt: wide where packs land, then a gentle funnel into the charger (packs used to jam here)
+RG_N, RG_F = 0.697, 0.903        # wide guards where packs land
+TN_N, TN_F = 0.717, 0.883        # guards flush with the tunnel walls
 frame += [wall(0.906, 0.60, 0.906, 0.81, 0.09, 0.19, "orange"), wall(0.69, 0.813, 0.91, 0.813, 0.09, 0.19),
           wall(RG_N, -0.05, RG_N, 0.60, 0.09, 0.14), wall(RG_F, -0.05, RG_F, 0.60, 0.09, 0.14),
           slant(RG_N, -0.05, TN_N, CH_Y1, 0.09, 0.14), slant(RG_F, -0.05, TN_F, CH_Y1, 0.09, 0.14),
@@ -255,18 +243,18 @@ frame += [wall(0.906, 0.60, 0.906, 0.81, 0.09, 0.19, "orange"), wall(0.69, 0.813
 # cross: stop wall, end wall, near guard
 frame += [wall(0.06, -1.928, 0.90, -1.928, 0.065, 0.15, "orange"), wall(0.893, -1.93, 0.893, -1.75, 0.065, 0.15),
           wall(0.075, -1.753, 0.72, -1.753, 0.065, 0.115)]
-# lift: tilted side guards in the lift frame (local +y = world -x)
+# lift guards, in the lift frame (local +y = world -x)
 Llift, rpy_lift, T_lift = BELT_LINKS["lift"][0], BELT_LINKS["lift"][1], BELT_LINKS["lift"][3]
 def lift_guard(local_x0, local_x1, local_y, mat):
     xm = (local_x0 + local_x1) / 2
     pw = T_lift @ np.array([xm, local_y, 0.015, 1.0])
     return P("box", (local_x1 - local_x0, 0.006, 0.05), tuple(pw[:3]), rpy_lift, mat=mat, collide=True, mu=0.2)
 L_lift = float(np.linalg.norm(np.subtract(BELTS["lift"][1], BELTS["lift"][0])))
-frame += [lift_guard(-L_lift / 2, L_lift / 2, 0.069, "orange"),                       # world -x side = stop for packs from the cross belt
-          lift_guard(-L_lift / 2 + 0.29, L_lift / 2, -0.069, "alu")]                  # world +x side, open where packs enter
+frame += [lift_guard(-L_lift / 2, L_lift / 2, 0.069, "orange"),                       # -x side stops packs coming off the cross belt
+          lift_guard(-L_lift / 2 + 0.29, L_lift / 2, -0.069, "alu")]                  # +x side, open where packs enter
 LIFT_DEG = math.degrees(-rpy_lift[1])
 
-# ---------------------------------------------------------------- station: moving links
+# --- station moving parts ---
 PUSH_POSE = (0, PUSH_FRONT_RETRACTED - PUSH_L / 2, FLOOR + 0.0005 + PUSH_H / 2)
 pusher = [box((PUSH_W, PUSH_L, PUSH_H), mat="alu", collide=True, mu=0.4),
           box((PUSH_W + 0.001, 0.006, PUSH_H + 0.001), (0, PUSH_L / 2 - 0.003, 0), mat="orange"),
@@ -274,7 +262,7 @@ pusher = [box((PUSH_W, PUSH_L, PUSH_H), mat="alu", collide=True, mu=0.4),
           cyl(0.008, 0.08, (0, -PUSH_L / 2 - 0.04, 0), (math.pi / 2, 0, 0), mat="alu")]
 
 CLAMP_Z = DECK + 0.004 + 0.02
-def clamp(side):  # side=-1 left (-x), +1 right (+x); pad faces the drone
+def clamp(side):  # side -1 = left (-x), +1 = right (+x)
     s = -side
     return [box((0.02, 0.52, 0.04), mat="orange", collide=True, mu=0.6),
             box((0.004, 0.50, 0.03), (s * 0.012, 0, 0), mat="rubber", collide=True, mu=1.0),
@@ -282,15 +270,15 @@ def clamp(side):  # side=-1 left (-x), +1 right (+x); pad faces the drone
             box((0.04, 0.06, 0.03), (-s * 0.03, -0.2, -0.005), mat="frame"),
             box((0.001, 0.4, 0.006), (s * 0.0105, 0, 0.012), mat="cyan_led")]
 CL_POSE = {-1: (-0.324, 0, CLAMP_Z), 1: (0.324, 0, CLAMP_Z)}
-CL_CLOSE = {-1: 0.181, 1: 0.184}   # pad touches rear legs (x=-0.145) / front legs (x=+0.128) + ~2 mm squeeze
+CL_CLOSE = {-1: 0.181, 1: 0.184}   # pads reach the legs plus ~2 mm of squeeze
 
-# charger stop pin: 0 = down (holds packs in the charger), 0.06 = up (releases)
+# charger stop pin: 0 holds packs, 0.06 lets one go
 PIN_POSE = (CH_X, -0.97, 0.11 + 0.005 + 0.025)
 pin = [box((0.13, 0.01, 0.05), mat="orange", collide=True, mu=0.2),
        box((0.13, 0.002, 0.008), (0, 0.006, 0.018), mat="red_led"),
        cyl(0.006, 0.12, (0, 0, 0.085), mat="alu")]
 
-# ---------------------------------------------------------------- drone tray + gates (drone frame)
+# --- drone tray and gates (drone frame) ---
 tray = [box((0.112, 0.15, 0.004), (0, 0, -0.054), mat="carbon", collide=True, mu=0.3),
         box((0.112, 0.14, 0.004), (0, 0, -0.098), mat="carbon", collide=True, mu=0.3),
         box((0.004, 0.14, 0.04), (-0.050, 0, -0.076), mat="carbon", collide=True, mu=0.3),
@@ -301,18 +289,16 @@ tray = [box((0.112, 0.15, 0.004), (0, 0, -0.054), mat="carbon", collide=True, mu
         box((0.001, 0.10, 0.004), (0.0525, 0, -0.07), mat="cyan_led")]
 tray += [cyl(0.005, 0.006, (sx * 0.045, sy * 0.06, -0.049), mat="alu") for sx in (-1, 1) for sy in (-1, 1)]
 GATE_POSE = {"gate_in": (0, -0.0715, -0.0565), "gate_out": (0, 0.0715, -0.0565)}
-# 3 cm tall x 8 cm wide: the swing keeps the bottom edge >= 9.5 mm above the feed rail top and
-# the gate fits between the rail guides (|x| >= 0.048), so the entry gate can open whatever the
-# drone's y offset. Still covers the top 25 mm of the 35 mm pack; the lid stops it lifting > 6.5 mm.
+# small gates so they clear the rail when they swing, but still hold the pack in
 gate = [box((0.08, 0.003, 0.030), (0, 0, -0.016), mat="orange", collide=True, mu=0.3),
         cyl(0.0025, 0.084, (0, 0, 0), (0, math.pi / 2, 0), mat="alu")]
 
-# landing camera housing (drone frame, relative to LANDING_CAM_XYZ); lens faces down
+# landing camera housing, lens facing down
 lcam = [box((0.026, 0.026, 0.012), mat="carbon"),
         cyl(0.007, 0.004, (0, 0, -0.008), mat="rubber"),
         box((0.016, 0.002, 0.002), (0, 0.012, 0.004), mat="cyan_led")]
 
-# ---------------------------------------------------------------- battery
+# --- battery ---
 battery = [box(BAT, mat="battery", collide=True, mu=0.8),
            box((0.0905, 0.05, 0.0355), mat="green"),
            box((0.0905, 0.008, 0.0355), (0, 0.061, 0), mat="carbon"),
@@ -320,7 +306,7 @@ battery = [box(BAT, mat="battery", collide=True, mu=0.8),
            box((0.008, 0.008, 0.001), (0.03, 0.04, BAT[2] / 2 + 0.0003), mat="green_led")]
 battery += [box((0.015, 0.002, 0.008), (sx * 0.022, sy * 0.0655, 0), mat="copper") for sx in (-1, 1) for sy in (-1, 1)]
 
-# ================================================================= write SDF
+# --- write SDF ---
 def write(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     open(path, "w").write(text)
@@ -340,7 +326,7 @@ def model_config(name, desc, deps=()):
 
 M = os.path.join(OUT, "models")
 
-# --- station
+# station
 st = ['<?xml version="1.0"?>', '<sdf version="1.9">', '  <model name="battery_swap_station">',
       '    <!-- Frame: origin = centre of the landing pad on the ground. Drone lands at (0, 0) facing +x.',
       '         Battery path: magazine (-y) -> drone tray -> drops onto the catch belt (+y) -> conveyor loop -> magazine top. -->',
@@ -382,7 +368,7 @@ write_aruco_png(f"{M}/battery_swap_station/materials/textures/{ARUCO_PNG}", ARUC
 write(f"{M}/battery_swap_station/model.config",
       model_config("battery_swap_station", "Automatic battery swap station: gravity-stack magazine, push slide, centering clamps, charging tunnel with stop pin."))
 
-# --- conveyor loop (static; each belt driven by its own TrackController)
+# conveyors, one TrackController per belt
 cv = ['<?xml version="1.0"?>', '<sdf version="1.9">', '  <model name="station_conveyors">', '    <static>true</static>',
       '    <!-- Spent-pack return loop: catch -> transfer -> return (through charger) -> cross -> lift -> magazine top.',
       '         Belt speed (m/s) on /conveyor/<name>/cmd_vel as gz.msgs.Double. Positive = normal direction. -->',
@@ -401,13 +387,13 @@ cv += ['  </model>', '</sdf>', '']
 write(f"{M}/station_conveyors/model.sdf", "\n".join(cv))
 write(f"{M}/station_conveyors/model.config", model_config("station_conveyors", "Five-belt return loop for spent packs: catch, transfer, return (through charger), cross and lift into the magazine."))
 
-# --- battery
+# battery
 bt = ['<?xml version="1.0"?>', '<sdf version="1.9">', '  <model name="swap_battery">',
       link("battery_link", (0, 0, 0), box_inertia(0.25, *BAT), battery), '  </model>', '</sdf>', '']
 write(f"{M}/swap_battery/model.sdf", "\n".join(bt))
 write(f"{M}/swap_battery/model.config", model_config("swap_battery", "Dummy 0.25 kg battery block (90 x 130 x 35 mm) for the payload tray."))
 
-# --- drone: user's SDF + tray + gates
+# drone: your SDF plus tray and gates
 drone = open(USER_DRONE_SDF).read()
 tray_block = "\n".join([
     "    <!-- ============ PAYLOAD TRAY (battery slot) ============",
@@ -472,7 +458,7 @@ write(f"{M}/iris_with_gimbal/model.config", model_config(
     "iris_with_gimbal", "Iris + gimbal + depth camera + lidar + payload battery tray with two servo gates.",
     ("iris_with_standoffs", "gimbal_small_3d")))
 
-# --- world
+# world
 plugins = open(os.path.join(IRIS_MODELS, "..", "worlds", "iris_runway.sdf")).read()
 plug_start = plugins.index("    <physics")
 plug_end = plugins.index("    <light")
@@ -525,7 +511,7 @@ for i in range(4):
 world += "  </world>\n</sdf>\n"
 write(f"{OUT}/worlds/battery_swap.sdf", world)
 
-# ================================================================= GLB
+# --- GLB ---
 def mk_mat(m):
     rgba, metal, rough, emis = MAT[m]
     kw = dict(baseColorFactor=[int(255 * c) for c in rgba], metallicFactor=metal, roughnessFactor=rough, name=m)
@@ -548,7 +534,7 @@ def tf(xyz):
     T = np.eye(4); T[:3, 3] = xyz; return T
 
 def add_parts(scene, parts, T, tag):
-    # merge same-material parts per link to keep the GLB light
+    # merge parts with the same material to keep the file small
     groups = {}
     for p in parts:
         if p["vis"]:
@@ -562,7 +548,7 @@ Z_UP_TO_Y_UP = np.array([[1, 0, 0, 0], [0, 0, 1, 0], [0, -1, 0, 0], [0, 0, 0, 1]
 
 def export(scene, path):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    scene.apply_transform(Z_UP_TO_Y_UP)   # glTF convention is Y-up
+    scene.apply_transform(Z_UP_TO_Y_UP)   # glTF is Y-up
     scene.export(path)
 
 G = os.path.join(OUT, "glb")
@@ -592,7 +578,7 @@ s = station_scene(); export(s, f"{G}/battery_swap_station.glb")
 s = trimesh.Scene(); add_parts(s, battery, np.eye(4), "battery"); export(s, f"{G}/swap_battery.glb")
 s = tray_scene(); add_parts(s, battery, tf((0, 0, TRAY_FLOOR_LOCAL + BAT[2] / 2 + 0.0005)), "battery"); export(s, f"{G}/payload_tray_with_battery.glb")
 
-# assembly: station + iris (upstream meshes) + tray + batteries, mid-swap pose
+# assembly preview: station + drone + batteries, mid-swap
 def iris_into(scene, T):
     body = trimesh.load(os.path.join(IRIS_MODELS, "iris_with_standoffs/meshes/iris.dae"), force="mesh")
     body.merge_vertices()
@@ -614,7 +600,7 @@ def assembly(pusher_q, gate_q, clamp_q, path):
     Td = tf((0, 0, DRONE_Z))
     iris_into(s, Td)
     tray_scene(Td, gate_q, s)
-    # batteries: in-tray (old one being pushed out), the one on the pusher path, and the stack
+    # batteries: old one being pushed out, new one on the slide, and the stack
     by = min(pusher_q, PUSH_STROKE) - PUSH_STROKE    # new battery travels with the pusher front
     zf = FLOOR + BAT[2] / 2 + 0.0005
     add_parts(s, battery, tf((0, MAG_C + pusher_q, zf)), "battery_new")

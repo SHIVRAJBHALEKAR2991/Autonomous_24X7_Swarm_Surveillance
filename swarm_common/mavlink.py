@@ -1,9 +1,4 @@
-"""Shared MAVLink flight primitives for the reactive-local-planner mission scripts.
-
-Needs MAVLINK20=1 in the environment (for obstacle_distance_send's extra
-fields) -- set via os.environ.setdefault('MAVLINK20', '1') before pymavlink
-is imported anywhere in the process.
-"""
+"""Shared MAVLink helpers for the mission scripts (needs MAVLINK20=1)."""
 
 import threading
 import time
@@ -15,8 +10,7 @@ SECTOR_DEG = 360.0 / N_SECTORS
 
 
 class VehicleState:
-    """Keeps the vehicle's last-known lat/lon/heading/altitude fresh via a
-    background thread reading GLOBAL_POSITION_INT."""
+    """Keeps the latest position, heading and altitude, updated in the background."""
 
     def __init__(self, conn):
         self.conn = conn
@@ -80,11 +74,7 @@ def yaw_relative(conn, relative_deg, yaw_rate_deg_s=30.0):
 
 
 def start_prx_keepalive(connection_str, source_system):
-    """PRX1_TYPE may still be set to MAVLink from an earlier session, which
-    blocks arming on 'PRX1: No Data' unless something feeds it -- send a
-    permanent 'no obstacles' reading (real avoidance is each script's own
-    local planner, see swarm_common.lidar.choose_heading). Own connection,
-    since sharing one across threads broke silently in grid_server_obs.py."""
+    """Keeps PRX1 happy with a steady 'no obstacles' reading on its own link."""
     link = mavutil.mavlink_connection(connection_str, source_system=source_system)
     link.wait_heartbeat(timeout=10)
     link.param_set_send('PRX1_TYPE', 2.0)

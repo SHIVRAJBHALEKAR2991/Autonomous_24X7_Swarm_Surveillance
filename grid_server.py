@@ -26,7 +26,7 @@ DRONE_NAMES = [f'drone{i+1}' for i in range(NUM_DRONES)]
 BASE_PORT   = 14550
 PORT_STEP   = 10
 
-# colours for each drone (canvas + indicators)
+# one colour per drone
 DRONE_COLORS = [
     '#00cfff','#ff9900','#00ff88','#ff4466',
     '#aa44ff','#ffff00','#ff66cc','#44ffff'
@@ -34,33 +34,31 @@ DRONE_COLORS = [
 
 app = Flask(__name__)
 
-# ── state ──────────────────────────────────────────────────────────────────
+# --- state ---
 state = {'phase': 'waiting'}
 
 visited      = {n: set() for n in DRONE_NAMES}
 drones       = {}
-drone_alt    = {}   # relative altitude (m) per drone, kept updated from telemetry
-drone_heading= {}   # heading (deg) per drone, kept updated from telemetry
+drone_alt    = {}   # altitude above home (m), from telemetry
+drone_heading= {}   # heading (deg), from telemetry
 mav          = {}
 last_seen    = {}
 cruise_alt   = {'value': 10}
 cruise_speed = {'value': 3}
 mission_running = {'active': False}
 
-# lat/lon/yaw captured the moment each drone is armed — RTL returns here
+# where each drone was armed; RTL comes back here
 home_pose    = {n: None for n in DRONE_NAMES}
 RTL_TIMEOUT_SECONDS = 120
 
-# battery-swap state
-battery_swap_flags = {n: False for n in DRONE_NAMES}   # toggled from the UI
-drone_status        = {n: 'idle' for n in DRONE_NAMES}  # 'mission' | 'returning_to_podium' |
-                                                          # 'landing' | 'swapping_battery' |
-                                                          # 'rearming'
+# battery swap state
+battery_swap_flags = {n: False for n in DRONE_NAMES}   # set from the UI
+drone_status        = {n: 'idle' for n in DRONE_NAMES}  # mission / returning_to_podium / landing / swapping_battery / rearming
 BATTERY_SWAP_SECONDS = 15
 LAND_TIMEOUT_SECONDS = 30
 REARM_ALT_SETTLE_SECONDS = 4
 
-# ── geometry ───────────────────────────────────────────────────────────────
+# --- geometry ---
 def parse_fence(path):
     pts = []
     with open(path) as f:
@@ -94,7 +92,7 @@ def generate_grid(poly):
     return cells
 
 def allocate(cells, n=NUM_DRONES):
-    # sort cells by longitude then split into n equal vertical strips
+    # sort cells west to east and cut them into n equal strips
     sorted_idx = sorted(range(len(cells)), key=lambda i: (cells[i][1]+cells[i][3])/2)
     size = len(sorted_idx) // n
     zones = []
@@ -102,7 +100,7 @@ def allocate(cells, n=NUM_DRONES):
         start = k * size
         end   = start + size if k < n-1 else len(sorted_idx)
         zones.append(sorted_idx[start:end])
-    return zones   # list of n lists
+    return zones
 
 def snake_path(indices, cells):
     rows={}
@@ -114,7 +112,7 @@ def snake_path(indices, cells):
         path.extend(row_sorted if r%2==0 else row_sorted[::-1])
     return path
 
-# ── gazebo fence spawner ───────────────────────────────────────────────────
+# --- fence in gazebo ---
 def gps_to_gz(lat,lon):
     return _gps_to_gz(lat, lon, ORIGIN_LAT, ORIGIN_LON)
 
@@ -182,7 +180,7 @@ def spawn_fence_in_gazebo(poly):
   </model></sdf>""")
     print("Fence spawned in Gazebo")
 
-# ── gazebo random obstacle spawner ─────────────────────────────────────────
+# --- random obstacles in gazebo ---
 OBSTACLE_MIN_HEIGHT = 1.5   # metres
 OBSTACLE_MAX_HEIGHT = 6.0
 OBSTACLE_MIN_RADIUS = 0.3
@@ -214,11 +212,11 @@ def spawn_obstacles_in_gazebo(poly, n):
   </model></sdf>""")
     print(f"{n} obstacles spawned in Gazebo")
 
-# ── fence loading (called from /load_fence route) ─────────────────────────
+# --- fence loading ---
 def load_fence():
     poly   = parse_fence(FENCE_FILE)
     cells  = generate_grid(poly)
-    zones  = allocate(cells)                          # list of NUM_DRONES lists
+    zones  = allocate(cells)
     paths  = [snake_path(z, cells) for z in zones]
     state.update({'phase':'ready','poly':poly,'cells':cells,
                   'zones':zones,'paths':paths})
@@ -229,7 +227,7 @@ def load_fence():
     sizes = [len(z) for z in zones]
     print(f"Fence loaded: {len(cells)} cells  zones={sizes}")
 
-# ── mavlink ────────────────────────────────────────────────────────────────
+# --- mavlink ---
 def arm_and_takeoff(drone, drone_name, alt=5, record_home=True):
     if record_home and drone_name in drones:
         lat, lon = drones[drone_name]
@@ -259,7 +257,7 @@ def send_pos(drone,lat,lon,alt):
         0b0000111111111000,int(lat*1e7),int(lon*1e7),alt,0,0,0,0,0,0,0,0)
 
 def nearest_podium(lat, lon):
-    """Podiums sit at each fence corner (state['poly']). Return the closest one."""
+    """Closest podium; there's one at each fence corner."""
     poly = state.get('poly') or []
     if not poly:
         return lat, lon
@@ -267,17 +265,12 @@ def nearest_podium(lat, lon):
     return best
 
 def land_drone(drone, lat, lon, yaw=0):
-    """Send a LAND command targeted at a specific lat/lon (and yaw) location."""
+    """Land at a given lat/lon and heading."""
     drone.mav.command_long_send(drone.target_system, drone.target_component,
         mavutil.mavlink.MAV_CMD_NAV_LAND, 0, 0, 0, 0, yaw, lat, lon, 0)
 
 def battery_swap_routine(drone, drone_name):
-    """
-    Fly to the nearest podium, land, wait BATTERY_SWAP_SECONDS,
-    then re-arm/take off and resume normal mission flight.
-    Runs on the same worker thread as run_mission - it blocks that
-    drone's mission loop until finished (or cancelled while still en route).
-    """
+    """Fly to the nearest podium, land, swap, then take off and resume the mission."""
     if drone_name not in drones:
         battery_swap_flags[drone_name] = False
         drone_status[drone_name] = 'mission'
@@ -286,7 +279,7 @@ def battery_swap_routine(drone, drone_name):
     lat, lon = drones[drone_name]
     plat, plon = nearest_podium(lat, lon)
 
-    # ── fly to the podium ────────────────────────────────────────────────
+    # fly to the podium
     drone_status[drone_name] = 'returning_to_podium'
     while mission_running['active'] and battery_swap_flags.get(drone_name):
         send_pos(drone, plat, plon, cruise_alt['value'])
@@ -295,23 +288,23 @@ def battery_swap_routine(drone, drone_name):
         time.sleep(0.3)
 
     if not (mission_running['active'] and battery_swap_flags.get(drone_name)):
-        # cancelled (toggled back off, or mission stopped) before reaching podium
+        # cancelled before reaching the podium
         drone_status[drone_name] = 'mission'
         battery_swap_flags[drone_name] = False
         return
 
-    # ── land at the podium ───────────────────────────────────────────────
+    # land
     drone_status[drone_name] = 'landing'
     land_drone(drone, plat, plon)
     timeout = time.time() + LAND_TIMEOUT_SECONDS
     while drone_alt.get(drone_name, 99) > 0.3 and time.time() < timeout:
         time.sleep(0.5)
 
-    # ── swap the battery ─────────────────────────────────────────────────
+    # swap the battery
     drone_status[drone_name] = 'swapping_battery'
     time.sleep(BATTERY_SWAP_SECONDS)
 
-    # ── re-arm, take off, resume ────────────────────────────────────────
+    # re-arm, take off, carry on
     drone_status[drone_name] = 'rearming'
     arm_and_takeoff(drone, drone_name, cruise_alt['value'], record_home=False)
     time.sleep(REARM_ALT_SETTLE_SECONDS)
@@ -321,12 +314,7 @@ def battery_swap_routine(drone, drone_name):
     drone_status[drone_name] = 'mission'
 
 def rtl_and_land(drone, drone_name):
-    """
-    Fly back to the lat/lon recorded when this drone was armed and land
-    facing the same heading it had at arm time. Falls back to the
-    autopilot's own RTL if no home pose was ever recorded (e.g. drone
-    was never armed through this server).
-    """
+    """Land where the drone was armed, facing the same way (falls back to the autopilot's RTL)."""
     pose = home_pose.get(drone_name)
     if not pose:
         drone.mav.command_long_send(drone.target_system, drone.target_component,
@@ -346,7 +334,7 @@ def rtl_and_land(drone, drone_name):
 
     drone_status[drone_name] = 'landing'
     set_yaw(drone, yaw)
-    time.sleep(2)   # give it a moment to rotate onto heading before touchdown
+    time.sleep(2)   # give it a moment to turn before touchdown
     land_drone(drone, lat, lon, yaw)
 
     timeout = time.time() + LAND_TIMEOUT_SECONDS
@@ -405,7 +393,7 @@ def mav_thread():
 
 threading.Thread(target=mav_thread,daemon=True).start()
 
-# ── routes ─────────────────────────────────────────────────────────────────
+# --- routes ---
 @app.route('/load_fence', methods=['POST'])
 def load_fence_route():
     try:
@@ -504,7 +492,7 @@ def stream():
     resp.headers['Connection']        = 'keep-alive'
     return resp
 
-# ── HTML ───────────────────────────────────────────────────────────────────
+# --- page ---
 HTML = """<!DOCTYPE html>
 <html>
 <head>
@@ -598,7 +586,7 @@ HTML = """<!DOCTYPE html>
   var W=640,H=640,PAD=55;
   var minLat,maxLat,minLon,maxLon;
 
-  // build drone indicators dynamically (led, name, online label, battery-swap switch, status)
+  // drone indicators: led, name, status, battery-swap switch
   (function(){
     var ds=document.getElementById('droneStatus');
     NAMES.forEach(function(name,i){
@@ -760,7 +748,7 @@ HTML = """<!DOCTYPE html>
       post('/rtl').then(d=>status(d.msg));
       var sb=document.getElementById('startBtn');
       sb.disabled=false;sb.innerText='START MISSION';
-      // RTL clears all battery-swap flags server-side; reflect that in the switches
+      // RTL clears the battery-swap flags, so reset the switches
       NAMES.forEach(function(name){
         var bat=document.getElementById('bat_'+name);
         if(bat) bat.checked=false;

@@ -1,9 +1,4 @@
-"""Real-time viewer for a Gazebo gpu_lidar PointCloudPacked topic.
-
-Run with /usr/bin/python3 (not the conda/venv default) -- that's the only
-interpreter on this machine with the gz-transport13 / gz-msgs10 bindings
-installed (apt packages python3-gz-transport13, python3-gz-msgs10).
-"""
+"""Live viewer for a Gazebo lidar point cloud (run with /usr/bin/python3 for the gz bindings)."""
 
 import argparse
 import threading

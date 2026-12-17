@@ -8,7 +8,7 @@ WORLD_OUT="/home/shivraj/ardupilot_gazebo/worlds/iris_runway_temp.sdf"
 
 echo "=== Setting up simulation for $N drone(s) ==="
 
-# ── create model copies for drones 3+ ────────────────────────────────────
+# --- model copies for drones 3+ ---
 for i in $(seq 2 $N); do
     MODEL_NAME="iris_with_gimbal${i}"
     MODEL_DIR="${MODEL_BASE}/${MODEL_NAME}"
@@ -43,7 +43,7 @@ for i in $(seq 2 $N); do
         "${MODEL_DIR}/model.config"
 done
 
-# ── generate temp SDF ─────────────────────────────────────────────────────
+# --- temp world ---
 cat > "$WORLD_OUT" << 'EOF'
 <?xml version="1.0" ?>
 <sdf version="1.9">
