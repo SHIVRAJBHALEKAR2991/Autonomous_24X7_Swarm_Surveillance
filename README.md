@@ -23,8 +23,8 @@
 
 | Swarm grid coverage | Lidar obstacle avoidance | Precision landing + battery swap |
 |:---:|:---:|:---:|
-| [![Swarm coverage](docs/media/swarm_coverage.gif)](Videos_Readme/swarm_initial_demo.mp4) | [![Obstacle avoidance](docs/media/obstacle_avoidance.gif)](Videos_Readme/swarm_obs_adv_demo.mp4) | [![Swap station](docs/media/swap_station.gif)](Videos_Readme/swapstation_demo.mp4) |
-| [▶ Full video](Videos_Readme/swarm_initial_demo.mp4) | [▶ Full video](Videos_Readme/swarm_obs_adv_demo.mp4) | [▶ Full video](Videos_Readme/swapstation_demo.mp4) |
+| [![Swarm coverage](docs/media/swarm_coverage.gif)](https://drive.google.com/file/d/1LsJAqFZvNaNC_ggUXQv_HLS33xHqzIcM/view?usp=sharing) | [![Obstacle avoidance](docs/media/obstacle_avoidance.gif)](https://drive.google.com/file/d/1hQokfNJrzj8s8PTDzlIp6bmTQcB0Chry/view?usp=sharing) | [![Swap station](docs/media/swap_station.gif)](https://drive.google.com/file/d/1L2fZqcKb8gDhWbCyig6Lszc454Nv0EGf/view?usp=sharing) |
+| [▶ Full video](https://drive.google.com/file/d/1LsJAqFZvNaNC_ggUXQv_HLS33xHqzIcM/view?usp=sharing) | [▶ Full video](https://drive.google.com/file/d/1hQokfNJrzj8s8PTDzlIp6bmTQcB0Chry/view?usp=sharing) | [▶ Full video](https://drive.google.com/file/d/1L2fZqcKb8gDhWbCyig6Lszc454Nv0EGf/view?usp=sharing) |
 
 ---
 
